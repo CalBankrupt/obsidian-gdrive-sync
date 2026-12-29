@@ -1,5 +1,11 @@
 node_modules/
 main.js
+gdrive-sync-cli.cjs
 data.json
+remote-cache.json
+.sync.lock
+.tmp-tests/
+.tmp-cli-test/
+.tmp-verify/
 *.zip
 

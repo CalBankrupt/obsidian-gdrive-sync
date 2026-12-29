@@ -1,11 +1,13 @@
 import { SyncProgress } from "./progress";
 import { App, Modal, Notice, ObsidianProtocolData, Platform, Plugin } from "obsidian";
 import { exchangeCode, isPendingValid, PendingAuth, prepareSignIn, PreparedSignIn, PROTOCOL_ACTION, refreshAccessToken } from "./auth";
+import { LoopbackHandle, startDesktopLoopbackAuth } from "./desktop-loopback-auth";
 import { DriveClient, FolderAccess, isSharedDrivePath } from "./drive";
 import { normalizeTransferChunkSizeMiB } from "./transfer-settings";
 import { cleanPath, DEFAULT_SETTINGS, GSyncSettings, GSyncSettingTab } from "./settings";
 import { CacheStore, RemoteCache } from "./remote-cache";
-import { runSync, SyncOptions, SyncResult, SyncScope, SyncState, syncWideWarnings, underPrefix } from "./sync";
+import { ALWAYS_EXCLUDED_DOTS, runSync, SyncOptions, SyncResult, SyncScope, SyncState, syncWideWarnings, underPrefix } from "./sync";
+import { ACTION_LABELS_ZH, checkSyncPlan, STATE_BADGES_ZH, SyncPlanReport } from "./check-plan";
 import { ConfigSyncResult, DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
 import { compactNotice, isNoticeMode, reportSections, settingsNeedAttention, settingsSummary, SyncReport } from "./sync-report";
 import { GSYNC_API_VERSION, GSyncApi, GSyncFolder, TeamsExtension } from "./api";
@@ -27,19 +29,27 @@ type SyncTotal = SyncResult & { needsRestart: boolean; needsTeams: boolean; sett
 
 /** "Show last sync report": what synced, what was skipped and why, and what failed. */
 class SyncReportModal extends Modal {
-  constructor(app: App, private report: SyncReport | null) {
+  constructor(app: App, private report: SyncReport | null, private zh: boolean) {
     super(app);
   }
   onOpen() {
     const { contentEl } = this;
-    this.setTitle("GSync: last sync report");
+    if (typeof this.setTitle === "function") {
+      this.setTitle(this.zh ? "Google Drive 同步：上次同步报告" : "GSync: last sync report");
+    }
     if (!this.report) {
-      contentEl.createEl("p", { text: "No sync has run since Obsidian started." });
+      contentEl.createEl("p", { text: this.zh ? "自本次启动 Obsidian 以来尚未执行过同步。" : "No sync has run since Obsidian started." });
       return;
     }
-    contentEl.createEl("p", { text: `Finished ${this.report.finishedAt.toLocaleString()}.` });
+    contentEl.createEl("p", {
+      text: this.zh
+        ? `完成时间：${this.report.finishedAt.toLocaleString()}`
+        : `Finished ${this.report.finishedAt.toLocaleString()}.`,
+    });
     const sections = reportSections(this.report);
-    if (!sections.length) contentEl.createEl("p", { text: "Nothing was skipped and nothing failed." });
+    if (!sections.length) {
+      contentEl.createEl("p", { text: this.zh ? "全部同步顺利完成，无跳过项、无错误。" : "Nothing was skipped and nothing failed." });
+    }
     for (const sec of sections) {
       contentEl.createEl("h4", { text: `${sec.title} (${sec.lines.length})` });
       const ul = contentEl.createEl("ul");
@@ -48,6 +58,154 @@ class SyncReportModal extends Modal {
   }
   onClose() {
     this.contentEl.empty();
+  }
+}
+
+/**
+ * git-sync-kit / cad-workspace 风格的双向同步控制与只读差异检查窗口：
+ * 「刷新检查（只读不改文件）」 → 展示 ↑待上传 / ↓待下载 / 🗑待回收 / ⚡冲突 清单 → 「立即双向同步」
+ */
+class SyncControlModal extends Modal {
+  private report: SyncPlanReport | null = null;
+  private busy = false;
+
+  constructor(app: App, private plugin: GSyncPlugin, private autoCheckOnOpen: boolean) {
+    super(app);
+    this.report = plugin.lastCheckReport;
+  }
+
+  onOpen() {
+    if (typeof this.setTitle === "function") {
+      this.setTitle("Google Drive 双向同步与差异预览");
+    }
+    this.render();
+    if (this.autoCheckOnOpen && !this.busy) {
+      void this.runCheck();
+    }
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+
+  private async runCheck() {
+    if (this.busy) return;
+    this.busy = true;
+    this.render("正在只读扫描本地与 Google Drive 差异（不改动任何文件）…");
+    try {
+      this.report = await this.plugin.checkPlan({ fullListing: false });
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  private async runSyncAction(allowDeletions = false) {
+    if (this.busy) return;
+    this.busy = true;
+    this.render("正在执行双向同步…");
+    try {
+      await this.plugin.sync(false, { allowDeletions });
+      this.report = await this.plugin.checkPlan({ fullListing: false });
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  private render(busyMessage?: string) {
+    const { contentEl } = this;
+    contentEl.empty();
+
+    const s = this.plugin.settings;
+    if (!s.clientId || !s.clientSecret || !s.refreshToken) {
+      contentEl.createEl("p", {
+        text: "⚠ 尚未完成 Google Drive 登录授权，请先在插件设置中填写 OAuth 凭据并登录。",
+      });
+      return;
+    }
+
+    const box = contentEl.createDiv({ cls: "gsync-modal-summary" });
+    const header = box.createDiv({ cls: "gsync-modal-summary-header" });
+    if (busyMessage) {
+      header.createSpan({ text: `🔄 ${busyMessage}` });
+    } else if (!this.report) {
+      header.createSpan({ text: `云端目录：${s.remoteFolder}（点击下方「刷新检查」预览差异清单）` });
+    } else {
+      const badge = STATE_BADGES_ZH[this.report.state];
+      header.createSpan({
+        text: `${badge.icon} ${badge.title}`,
+        cls: `gsync-state-${this.report.state}`,
+      });
+      header.createSpan({
+        text: new Date(this.report.checkedAt).toLocaleTimeString(),
+        cls: "gsync-badge",
+      });
+    }
+
+    if (this.report && !busyMessage) {
+      box.createDiv({
+        text: `云端路径：${s.remoteFolder} · ${this.report.message}`,
+        cls: "gsync-modal-counts",
+      });
+
+      const c = this.report.counts;
+      const badges = box.createDiv({ cls: "gsync-modal-counts gsync-modal-badges" });
+      badges.createSpan({ text: `↑ 待上传 ${c.uploadNew + c.uploadEdit}`, cls: "gsync-badge gsync-badge-up" });
+      badges.createSpan({ text: `↓ 待下载 ${c.downloadNew + c.downloadEdit}`, cls: "gsync-badge gsync-badge-down" });
+      badges.createSpan({ text: `🗑 待回收 ${c.deleteLocal + c.deleteRemote}`, cls: "gsync-badge gsync-badge-del" });
+      if (c.conflicts > 0) {
+        badges.createSpan({ text: `⚡ 双端冲突 ${c.conflicts}（将自动保留双方）`, cls: "gsync-badge gsync-badge-conflict" });
+      }
+      if (this.report.state === "latest") {
+        badges.createSpan({ text: "✓ 无差异", cls: "gsync-badge gsync-badge-ok" });
+      }
+    }
+
+    const actions = contentEl.createDiv({ cls: "gsync-modal-actions" });
+    const onBtnClick = (btn: HTMLButtonElement, fn: () => void) => {
+      btn.disabled = this.busy;
+      if (typeof btn.addEventListener === "function") btn.addEventListener("click", fn);
+    };
+    const checkBtn = actions.createEl("button", { text: "🔍 刷新状态（只读检查）" });
+    onBtnClick(checkBtn, () => void this.runCheck());
+
+    const syncBtn = actions.createEl("button", { text: "🔄 立即双向同步", cls: "mod-cta" });
+    onBtnClick(syncBtn, () => void this.runSyncAction(false));
+
+    if (this.report?.holdDeletions) {
+      const allowDelBtn = actions.createEl("button", {
+        text: "⚠ 允许本次超限删除并同步",
+        cls: "mod-warning",
+      });
+      onBtnClick(allowDelBtn, () => void this.runSyncAction(true));
+    }
+
+    const reportBtn = actions.createEl("button", { text: "📋 查看上次同步报告" });
+    onBtnClick(reportBtn, () => {
+      this.close();
+      this.plugin.showLastReport();
+    });
+
+    if (this.report && this.report.items.length > 0) {
+      contentEl.createEl("h4", {
+        text: `差异文件清单（共 ${this.report.items.length}${this.report.truncated ? "+" : ""} 项）`,
+      });
+      const listEl = contentEl.createDiv({ cls: "gsync-diff-list" });
+      for (const item of this.report.items) {
+        const row = listEl.createDiv({ cls: "gsync-diff-row" });
+        const tagCls =
+          item.action === "upload-new" || item.action === "upload-edit"
+            ? "gsync-badge-up"
+            : item.action === "download-new" || item.action === "download-edit"
+            ? "gsync-badge-down"
+            : item.action === "conflict"
+            ? "gsync-badge-conflict"
+            : "gsync-badge-del";
+        row.createSpan({ text: ACTION_LABELS_ZH[item.action], cls: `gsync-diff-tag ${tagCls}` });
+        row.createSpan({ text: item.path });
+      }
+    }
   }
 }
 
@@ -60,6 +218,7 @@ export default class GSyncPlugin extends Plugin {
   access = new Map<string, FolderAccess>();
   /** The GSync Teams add-on, when it's installed, enabled and licensed. */
   teams: TeamsExtension | null = null;
+  lastCheckReport: SyncPlanReport | null = null;
   private accessToken = "";
   private expiresAt = 0;
   private syncing = false;
@@ -67,8 +226,10 @@ export default class GSyncPlugin extends Plugin {
   private interruptedLastTime = false;
   private pendingAuth: PendingAuth | null = null;
   private prepared: PreparedSignIn | null = null;
+  private loopbackHandle: LoopbackHandle | null = null;
   private autoSyncId: number | null = null;
   private statusEl!: HTMLElement;
+  private ribbonEl: HTMLElement | null = null;
   private activeProgress: SyncProgress | null = null;
   private progressNotice: Notice | null = null;
   private progressLastPaint = 0;
@@ -78,6 +239,10 @@ export default class GSyncPlugin extends Plugin {
 
   get driveClient(): DriveClient {
     return this.drive;
+  }
+
+  private get isZh(): boolean {
+    return this.settings.uiLanguage === "zh";
   }
 
   isTeams(): boolean {
@@ -112,7 +277,12 @@ export default class GSyncPlugin extends Plugin {
 
   async onload() {
     const data = ((await this.loadData()) ?? {}) as PluginData;
-    this.settings = { ...DEFAULT_SETTINGS, ...(data.settings ?? {}) };
+    const runtimeDefaults: Partial<GSyncSettings> = {
+      uiLanguage: "zh",
+      syncDotFolders: true,
+      authMode: Platform.isMobile ? "web" : "loopback",
+    };
+    this.settings = { ...DEFAULT_SETTINGS, ...runtimeDefaults, ...(data.settings ?? {}) };
     this.settings.configSync = { ...DEFAULT_CONFIG_SYNC, ...(data.settings?.configSync ?? {}) };
     this.settings.pairs = (this.settings.pairs ?? []).map((p) => ({ ...p }));
     this.pairStates = data.pairStates ?? {};
@@ -128,43 +298,215 @@ export default class GSyncPlugin extends Plugin {
     this.settingTab = new GSyncSettingTab(this.app, this);
     this.addSettingTab(this.settingTab);
     this.statusEl = this.addStatusBarItem();
-    this.setStatus("GSync: idle");
+    if (typeof this.statusEl.addClass === "function") this.statusEl.addClass("gsync-statusbar-btn");
+    if (typeof this.statusEl.setAttribute === "function") {
+      this.statusEl.setAttribute("aria-label", "点击打开 Google Drive 双向同步与差异检查面板");
+    }
+    if (typeof this.statusEl.addEventListener === "function") {
+      this.statusEl.addEventListener("click", () => this.openControlModal(false));
+    }
+    this.setStatus(this.isZh ? "GDrive: 就绪" : "GSync: idle");
 
-    this.addRibbonIcon("refresh-cw", "Sync with Google Drive", () => void this.sync(false));
-    this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void this.sync(false) });
+    this.ribbonEl = this.addRibbonIcon(
+      "refresh-cw",
+      this.isZh ? "Google Drive 双向同步" : "Sync with Google Drive",
+      () => {
+        if (this.settings.twoStageRibbon) this.openControlModal(true);
+        else void this.sync(false);
+      }
+    );
+
+    this.addCommand({
+      id: "sync-now",
+      name: this.isZh ? "立即双向同步" : "Sync now",
+      callback: () => void this.sync(false),
+    });
+    this.addCommand({
+      id: "check-sync-diff",
+      name: this.isZh ? "检查云端差异 / 同步预览（只读不改文件）" : "Check Drive differences (dry-run preview)",
+      callback: () => this.openControlModal(true),
+    });
+    this.addCommand({
+      id: "open-sync-panel",
+      name: this.isZh ? "打开双向同步控制面板" : "Open sync control panel",
+      callback: () => this.openControlModal(false),
+    });
     this.addCommand({
       id: "sync-now-full-listing",
-      name: "Sync now, listing every Drive folder",
+      name: this.isZh ? "全量扫描云端目录并双向同步" : "Sync now, listing every Drive folder",
       callback: () => void this.sync(false, { fullListing: true }),
     });
     this.addCommand({
       id: "sync-now-allowing-deletions",
-      name: "Sync now, allowing deletions",
+      name: this.isZh ? "允许超限删除并执行一次同步" : "Sync now, allowing deletions",
       callback: () => void this.sync(false, { allowDeletions: true }),
     });
 
-    this.addCommand({ id: "show-sync-progress", name: "Show sync progress", callback: () => this.showSyncProgress() });
-    this.addCommand({ id: "show-last-sync-report", name: "Show last sync report", callback: () => this.showLastReport() });
-    this.register(() => this.progressNotice?.hide());
+    this.addCommand({
+      id: "show-sync-progress",
+      name: this.isZh ? "查看当前同步实时进度" : "Show sync progress",
+      callback: () => this.showSyncProgress(),
+    });
+    this.addCommand({
+      id: "show-last-sync-report",
+      name: this.isZh ? "查看上次同步报告" : "Show last sync report",
+      callback: () => this.showLastReport(),
+    });
+    this.register(() => {
+      this.progressNotice?.hide();
+      this.loopbackHandle?.cancel();
+    });
 
     // Google -> callback.html -> obsidian://gsync-auth?code=...&state=...
     this.registerObsidianProtocolHandler(PROTOCOL_ACTION, (params) => {
       void this.finishSignIn(params);
     });
 
-    this.app.workspace.onLayoutReady(() => {
-      if (this.interruptedLastTime) {
-        new Notice("GSync: the last sync didn't finish (Obsidian closed or crashed). Auto-sync on startup was skipped. Progress was saved, so tap Sync now to resume.", 15000);
-        return;
-      }
-      if (this.settings.syncOnStartup && this.settings.refreshToken) {
-        window.setTimeout(() => void this.sync(true), 5000);
-      }
-    });
+    if (typeof this.app.workspace?.onLayoutReady === "function") {
+      this.app.workspace.onLayoutReady(() => {
+        if (this.interruptedLastTime) {
+          new Notice(
+            this.isZh
+              ? "GDrive 同步：上次同步未完成（Obsidian 被关闭或中断），已跳过启动自动同步。此前进度已保存，点击同步按钮即可断点续传。"
+              : "GSync: the last sync didn't finish (Obsidian closed or crashed). Auto-sync on startup was skipped. Progress was saved, so tap Sync now to resume.",
+            15000
+          );
+          return;
+        }
+        if (this.settings.syncOnStartup && this.settings.refreshToken) {
+          window.setTimeout(() => void this.sync(true), 5000);
+        }
+      });
+    }
     this.scheduleAutoSync();
     // "Sync soon after edits": a sync starts a little after the last change in the vault.
-    for (const event of ["create", "modify", "delete", "rename"] as const) {
-      this.registerEvent(this.app.vault.on(event as "create", (file) => this.vaultChanged(file.path)));
+    if (typeof this.app.vault?.on === "function") {
+      for (const event of ["create", "modify", "delete", "rename"] as const) {
+        this.registerEvent(this.app.vault.on(event as "create", (file) => this.vaultChanged(file.path)));
+      }
+    }
+  }
+
+  onunload() {
+    if (this.autoSyncId !== null) {
+      window.clearInterval(this.autoSyncId);
+      this.autoSyncId = null;
+    }
+    if (this.editTimer !== null) {
+      window.clearTimeout(this.editTimer);
+      this.editTimer = null;
+    }
+    this.loopbackHandle?.cancel();
+    this.loopbackHandle = null;
+  }
+
+  openControlModal(autoCheck = false) {
+    new SyncControlModal(this.app, this, autoCheck).open();
+  }
+
+  async checkPlan(opts: { fullListing?: boolean } = {}): Promise<SyncPlanReport> {
+    this.ribbonEl?.addClass("gsync-ribbon-busy");
+    this.setStatus(this.isZh ? "GDrive: 检查差异中…" : "GSync: checking…");
+    try {
+      this.drive.resetCache();
+      const pairs = this.settings.pairs.filter((p) => !this.validatePairs().has(p.id));
+      const remoteCache = this.settings.readChangesOnly === false ? undefined : this.remoteCacheStore();
+      const report = await checkSyncPlan(
+        this.app,
+        this.drive,
+        this.settings,
+        this.state,
+        {
+          localPrefix: "",
+          remotePath: this.settings.remoteFolder,
+          otherPrefixes: pairs.map((p) => cleanPath(p.local)),
+          readOnly: false,
+        },
+        { remoteCache, cacheKey: "main", fullListing: opts.fullListing }
+      );
+      this.lastCheckReport = report;
+      const badge = STATE_BADGES_ZH[report.state];
+      const upCount = report.counts.uploadNew + report.counts.uploadEdit;
+      const downCount = report.counts.downloadNew + report.counts.downloadEdit;
+      if (report.state === "latest") {
+        this.setStatus(this.isZh ? `GDrive: ✓ 已同步` : `GSync: ✓ up to date`, "latest");
+      } else if (report.state === "error") {
+        this.setStatus(this.isZh ? `GDrive: ✗ 检查失败` : `GSync: error`, "error");
+      } else {
+        const detail = [upCount ? `↑${upCount}` : "", downCount ? `↓${downCount}` : "", report.counts.conflicts ? `⚡${report.counts.conflicts}` : ""]
+          .filter(Boolean)
+          .join(" ");
+        this.setStatus(`GDrive: ${badge.icon} ${detail}`.trim(), report.state);
+      }
+      return report;
+    } finally {
+      if (!this.syncing) this.ribbonEl?.removeClass("gsync-ribbon-busy");
+    }
+  }
+
+  getPendingLoopbackUrl(): string {
+    return this.loopbackHandle?.url ?? "";
+  }
+
+  cancelLoopbackSignIn(): void {
+    this.loopbackHandle?.cancel();
+    this.loopbackHandle = null;
+  }
+
+  async startLoopbackSignIn(): Promise<void> {
+    if (Platform.isMobile) {
+      new Notice(this.isZh ? "移动端不支持 127.0.0.1 本地回环，请在设置中切换为 Web 回调页模式。" : "Loopback sign-in is desktop-only.");
+      return;
+    }
+    this.cancelLoopbackSignIn();
+    try {
+      const handle = await startDesktopLoopbackAuth({
+        clientId: this.settings.clientId,
+        clientSecret: this.settings.clientSecret,
+        vaultName: this.app.vault.getName(),
+        onTokens: async (tokens) => {
+          this.loopbackHandle = null;
+          this.settings.refreshToken = tokens.refreshToken;
+          this.setAccessToken(tokens.accessToken, tokens.expiresAt);
+          await this.saveAll();
+          this.settingTab.refresh();
+          new Notice(this.isZh ? "✓ 已成功登录并连接 Google Drive！" : "GSync: signed in to Google Drive.");
+        },
+        onError: (err) => {
+          this.loopbackHandle = null;
+          this.settingTab.refresh();
+          new Notice(
+            this.isZh ? `Google Drive 登录失败：${err.message}` : `GSync sign-in failed: ${err.message}`,
+            15000
+          );
+        },
+      });
+      this.loopbackHandle = handle;
+      this.settingTab.refresh();
+      const win = window.open(handle.url);
+      if (win === null) {
+        await navigator.clipboard.writeText(handle.url).catch(() => undefined);
+        new Notice(
+          this.isZh
+            ? "未能自动弹出浏览器，授权链接已自动复制到剪贴板，请粘贴到浏览器中打开完成授权。"
+            : "Couldn't open your browser. The sign-in link was copied to your clipboard.",
+          15000
+        );
+      } else {
+        new Notice(
+          this.isZh
+            ? "已在浏览器中打开 Google 授权页面，点击允许后将自动完成登录。"
+            : "Finish signing in in your browser.",
+          10000
+        );
+      }
+    } catch (e) {
+      this.loopbackHandle = null;
+      this.settingTab.refresh();
+      new Notice(
+        this.isZh ? `启动本地回环登录失败：${(e as Error).message}` : `Loopback sign-in failed: ${(e as Error).message}`,
+        15000
+      );
     }
   }
 
@@ -244,7 +586,7 @@ export default class GSyncPlugin extends Plugin {
   startSignIn(): void {
     const p = this.prepared;
     if (!p || !p.url.includes(encodeURIComponent(this.settings.clientId)) || p.pending.redirectUri !== this.settings.redirectUri) {
-      new Notice("Preparing sign-in… tap Sign in with Google again in a moment.");
+      new Notice(this.isZh ? "正在准备授权链接，请稍候再点一次登录按钮。" : "Preparing sign-in… tap Sign in with Google again in a moment.");
       void this.prepareSignInLink();
       return;
     }
@@ -252,14 +594,23 @@ export default class GSyncPlugin extends Plugin {
     this.pendingAuth = p.pending;
     this.prepared = null; // each attempt gets fresh codes
     if (win === null) {
-      // Browser was blocked: hand the link over another way.
       void navigator.clipboard.writeText(p.url).catch(() => undefined);
-      new Notice("Couldn't open your browser. The sign-in link was copied: paste it into Safari or Chrome.", 15000);
+      new Notice(
+        this.isZh
+          ? "无法自动打开浏览器，登录链接已复制到剪贴板，请手动粘贴到浏览器打开。"
+          : "Couldn't open your browser. The sign-in link was copied: paste it into Safari or Chrome.",
+        15000
+      );
     } else {
-      new Notice("Finish signing in in your browser. It will send you back to Obsidian.", 10000);
+      new Notice(
+        this.isZh
+          ? "请在浏览器中完成 Google 授权，完成后将自动跳回 Obsidian。"
+          : "Finish signing in in your browser. It will send you back to Obsidian.",
+        10000
+      );
     }
-    void this.saveAll(); // survives the app being closed while the browser is open
-    void this.prepareSignInLink(); // ready for a retry
+    void this.saveAll();
+    void this.prepareSignInLink();
   }
 
   private async finishSignIn(params: ObsidianProtocolData) {
@@ -272,9 +623,12 @@ export default class GSyncPlugin extends Plugin {
       const tokens = await exchangeCode(this.settings.clientId, this.settings.clientSecret, params.code, pending);
       this.settings.refreshToken = tokens.refreshToken;
       this.setAccessToken(tokens.accessToken, tokens.expiresAt);
-      new Notice("GSync: signed in to Google Drive.");
+      new Notice(this.isZh ? "✓ 已成功登录 Google Drive！" : "GSync: signed in to Google Drive.");
     } catch (e) {
-      new Notice(`GSync sign-in failed: ${(e as Error).message}`, 15000);
+      new Notice(
+        this.isZh ? `Google Drive 登录失败：${(e as Error).message}` : `GSync sign-in failed: ${(e as Error).message}`,
+        15000
+      );
     } finally {
       this.pendingAuth = null;
       await this.saveAll();
@@ -290,7 +644,7 @@ export default class GSyncPlugin extends Plugin {
   private async getAccessToken(): Promise<string> {
     if (this.accessToken && Date.now() < this.expiresAt) return this.accessToken;
     const { clientId, clientSecret, refreshToken } = this.settings;
-    if (!refreshToken) throw new Error("Not signed in to Google Drive.");
+    if (!refreshToken) throw new Error(this.isZh ? "尚未登录 Google Drive。" : "Not signed in to Google Drive.");
     const t = await refreshAccessToken(clientId, clientSecret, refreshToken);
     this.setAccessToken(t.accessToken, t.expiresAt);
     return t.accessToken;
@@ -301,23 +655,36 @@ export default class GSyncPlugin extends Plugin {
     this.autoSyncId = null;
     const mins = this.settings.autoSyncMinutes;
     if (mins > 0) {
-      this.autoSyncId = window.setInterval(() => void this.sync(true), mins * 60 * 1000);
+      const id = window.setInterval(() => void this.sync(true), mins * 60 * 1000);
+      (id as unknown as { unref?: () => void })?.unref?.();
+      this.autoSyncId = id;
       this.registerInterval(this.autoSyncId);
     }
   }
 
-  private setStatus(text: string) {
-    this.statusEl.setText(text);
+  private setStatus(text: string, stateClass?: string) {
+    if (typeof this.statusEl?.setText === "function") this.statusEl.setText(text);
+    if (typeof this.statusEl?.removeClass === "function") {
+      for (const cls of ["gsync-state-latest", "gsync-state-stale", "gsync-state-ahead", "gsync-state-diverged", "gsync-state-conflict", "gsync-state-error"]) {
+        this.statusEl.removeClass(cls);
+      }
+    }
+    if (stateClass && typeof this.statusEl?.addClass === "function") {
+      this.statusEl.addClass(`gsync-state-${stateClass}`);
+    }
   }
 
   private showSyncProgress() {
-    if (!this.activeProgress) { new Notice("No sync in progress."); return; }
+    if (!this.activeProgress) {
+      new Notice(this.isZh ? "当前没有正在进行的同步任务。" : "No sync in progress.");
+      return;
+    }
     this.progressNotice?.hide();
     this.progressNotice = new Notice(this.activeProgress.text(), 0);
   }
 
   showLastReport() {
-    new SyncReportModal(this.app, this.lastReport).open();
+    new SyncReportModal(this.app, this.lastReport, this.isZh).open();
   }
 
   private renderProgress(force = false, showNotice = false) {
@@ -335,13 +702,21 @@ export default class GSyncPlugin extends Plugin {
   validatePairs(): Map<string, string> {
     const problems = new Map<string, string>();
     const pairs = this.settings.pairs;
+    const configDir = this.app.vault.configDir;
     for (const p of pairs) {
       const local = cleanPath(p.local);
-      if (!local || !p.remote) problems.set(p.id, "Set both a vault folder and a Drive folder.");
-      else if (local.split("/").some((seg) => seg.startsWith("."))) problems.set(p.id, "Hidden folders can't be synced.");
-      else if (pairs.some((o) => o !== p && o.local && (underPrefix(local, cleanPath(o.local)) || underPrefix(cleanPath(o.local), local))))
-        problems.set(p.id, `"${local}" overlaps another folder pair.`);
-      else if (isSharedDrivePath(p.remote) && !this.isTeams()) problems.set(p.id, TEAMS_NEEDED);
+      const segs = local.split("/");
+      if (!local || !p.remote) {
+        problems.set(p.id, this.isZh ? "请同时填写本地子目录和云端目录。" : "Set both a vault folder and a Drive folder.");
+      } else if (local === configDir || local.startsWith(configDir + "/") || segs.some((seg) => ALWAYS_EXCLUDED_DOTS.has(seg))) {
+        problems.set(p.id, this.isZh ? "不能单独映射 .obsidian / .git / .trash 目录。" : "System folders (.obsidian/.git/.trash) can't be paired.");
+      } else if (!this.settings.syncDotFolders && segs.some((seg) => seg.startsWith("."))) {
+        problems.set(p.id, this.isZh ? "请先开启「同步隐藏目录」选项后再映射隐藏文件夹。" : "Hidden folders can't be synced while dot-folder sync is off.");
+      } else if (pairs.some((o) => o !== p && o.local && (underPrefix(local, cleanPath(o.local)) || underPrefix(cleanPath(o.local), local)))) {
+        problems.set(p.id, this.isZh ? `"${local}" 与另一个文件夹映射路径重叠。` : `"${local}" overlaps another folder pair.`);
+      } else if (isSharedDrivePath(p.remote) && !this.isTeams()) {
+        problems.set(p.id, TEAMS_NEEDED);
+      }
     }
     return problems;
   }
@@ -406,7 +781,6 @@ export default class GSyncPlugin extends Plugin {
 
     for (const job of jobs) {
       try {
-        // A folder that synced before is not created again (see runSync).
         const rootId = await this.drive.ensureFolderPath(job.scope.remotePath, { create: Object.keys(job.state()).length === 0 });
         const access = await this.drive.folderAccess(rootId);
         this.access.set(job.id, access);
@@ -416,8 +790,7 @@ export default class GSyncPlugin extends Plugin {
           if (!access.canEdit) {
             total.warnings.push("Settings sync skipped: the whole-vault Drive folder is view-only for you.");
             total.settingsNotRun = "Didn't run: the whole-vault Drive folder is view-only for you.";
-          }
-          else {
+          } else {
             this.activeProgress?.settings(0, 0);
             this.renderProgress(true, !quiet);
             const c = await runConfigSync(this.app, this.drive, s.configSync, rootId, this.configState, {
@@ -450,24 +823,26 @@ export default class GSyncPlugin extends Plugin {
 
   async sync(quiet: boolean, options: SyncOptions = {}) {
     if (this.syncing) {
-      if (!quiet) new Notice("Sync already running.");
+      if (!quiet) new Notice(this.isZh ? "同步任务正在运行中，请稍候。" : "Sync already running.");
       return;
     }
     const s = this.settings;
     if (!s.clientId || !s.clientSecret || !s.refreshToken) {
-      if (!quiet) new Notice("GSync: set up and sign in from the plugin settings first.");
+      if (!quiet) new Notice(this.isZh ? "GDrive 同步：请先打开插件设置填写 OAuth 凭据并登录 Google Drive。" : "GSync: set up and sign in from the plugin settings first.");
       return;
     }
     this.syncing = true;
     this.syncInProgress = true;
     this.interruptedLastTime = false;
+    this.ribbonEl?.addClass("gsync-ribbon-busy");
     await this.saveAll();
-    this.setStatus("GSync: syncing…");
-    this.activeProgress = new SyncProgress();
+    this.setStatus(this.isZh ? "GDrive: 正在同步…" : "GSync: syncing…");
+    this.activeProgress = new SyncProgress(() => performance.now(), this.isZh ? "zh" : "en");
     this.renderProgress(true, !quiet);
     try {
       const r = await this.syncAllFolders(quiet, options);
       this.syncInProgress = false;
+      this.lastCheckReport = null;
       await this.saveAll();
       this.lastReport = { finishedAt: new Date(), notes: { skipped: r.skipped, errors: r.errors }, settings: r.settings, settingsNotRun: r.settingsNotRun };
       const allErrors = [...r.errors, ...(r.settings?.errors ?? [])];
@@ -476,21 +851,25 @@ export default class GSyncPlugin extends Plugin {
       if (r.downloaded) parts.push(`↓${r.downloaded}`);
       if (r.retimed) parts.push(`🕒${r.retimed}`);
       if (r.deletedLocal + r.deletedRemote) parts.push(`🗑${r.deletedLocal + r.deletedRemote}`);
-      if (r.conflicts.length) parts.push(`⚠ ${r.conflicts.length} conflict(s)`);
-      const summary = parts.length ? parts.join(" ") : "up to date";
-      this.setStatus(`GSync: ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} ${allErrors.length ? "⚠" : "✓"}`);
+      if (r.conflicts.length) parts.push(this.isZh ? `⚡${r.conflicts.length} 项冲突` : `⚠ ${r.conflicts.length} conflict(s)`);
+      const summary = parts.length ? parts.join(" ") : (this.isZh ? "已是最新" : "up to date");
+      const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      this.setStatus(
+        `${this.isZh ? "GDrive" : "GSync"}: ${timeStr} ${allErrors.length ? "⚠" : "✓"}`,
+        allErrors.length ? "error" : "latest"
+      );
 
       const mode = s.notices;
+      const prefix = this.isZh ? "GDrive 同步" : "GSync";
       if (mode === "all") {
-        if (!quiet || parts.length || allErrors.length) new Notice(`GSync: ${summary}`);
+        if (!quiet || parts.length || allErrors.length) new Notice(`${prefix}: ${summary}`);
       } else {
         const changed = !!(r.uploaded || r.downloaded || r.retimed || r.deletedLocal || r.deletedRemote);
         const text = compactNotice({ summary, changed, skipped: r.skipped.length, settings: r.settings, readOnlyKept: r.readOnlyKept.length }, mode, quiet);
         if (text) {
-          // One line; the lists are in the report.
           const msg = createFragment();
-          msg.appendText(text + " ");
-          const link = msg.createEl("a", { text: "Show report", href: "#" });
+          msg.appendText((this.isZh ? text.replace(/^GSync:/, "GDrive 同步:") : text) + " ");
+          const link = msg.createEl("a", { text: this.isZh ? "查看报告" : "Show report", href: "#" });
           link.addEventListener("click", (ev) => {
             ev.preventDefault();
             this.showLastReport();
@@ -499,52 +878,78 @@ export default class GSyncPlugin extends Plugin {
         }
       }
       if (r.conflicts.length) {
-        new Notice(`Both sides changed; Drive's version saved as a "(conflict …)" copy:\n${r.conflicts.slice(0, 5).join("\n")}`, 15000);
+        new Notice(
+          this.isZh
+            ? `检测到双端同时修改，已自动保留本机原稿并将云端版本另存为 "(conflict …)" 副本：\n${r.conflicts.slice(0, 5).join("\n")}`
+            : `Both sides changed; Drive's version saved as a "(conflict …)" copy:\n${r.conflicts.slice(0, 5).join("\n")}`,
+          15000
+        );
       }
       if (allErrors.length) {
         console.error("[gsync] errors", allErrors);
-        new Notice(`${allErrors.length} file(s) failed to sync. First: ${allErrors[0]}`, 15000);
+        new Notice(
+          this.isZh
+            ? `${allErrors.length} 项同步未完成。首条原因：${allErrors[0]}`
+            : `${allErrors.length} file(s) failed to sync. First: ${allErrors[0]}`,
+          15000
+        );
       }
       const c = r.settings;
       if (mode === "all" && c && (!quiet || c.items.some((i) => i.outcome !== "not synced"))) {
-        // Says that settings sync has finished, what it did, and where to see the details.
         const msg = createFragment();
         msg.appendText(settingsSummary(c) + " ");
-        const link = msg.createEl("a", { text: "Show details", href: "#" });
+        const link = msg.createEl("a", { text: this.isZh ? "查看详情" : "Show details", href: "#" });
         link.addEventListener("click", (ev) => {
           ev.preventDefault();
           this.showLastReport();
         });
         new Notice(msg, settingsNeedAttention(c) ? 0 : 10000);
       }
-      // Only on a sync the user started, so auto-sync never repeats it.
       const offer = this.teamsOffer();
-      if (r.needsTeams && !quiet && offer !== "none") {
+      if (r.needsTeams && !quiet && offer !== "none" && !this.isZh) {
         const msg = createFragment();
         msg.appendText(`GSync: ${TEAMS_NEEDED}`);
         appendTeamsLink(msg, offer);
         new Notice(msg, 15000);
       }
       if (mode === "all" && r.readOnlyKept.length) {
-        new Notice(`${r.readOnlyKept.length} change(s) in view-only folders stayed on this device (edits are kept as "(local edit …)" copies):\n${r.readOnlyKept.slice(0, 5).join("\n")}`, 15000);
+        new Notice(
+          this.isZh
+            ? `只读目录中有 ${r.readOnlyKept.length} 处本地改动已另存为 "(local edit …)" 本地副本：\n${r.readOnlyKept.slice(0, 5).join("\n")}`
+            : `${r.readOnlyKept.length} change(s) in view-only folders stayed on this device (edits are kept as "(local edit …)" copies):\n${r.readOnlyKept.slice(0, 5).join("\n")}`,
+          15000
+        );
       }
       if (r.needsRestart) {
-        new Notice("GSync: settings or plugins arrived from another device. Restart Obsidian to apply them.", 0);
+        new Notice(
+          this.isZh
+            ? "GDrive 同步：已从其他设备同步新的配置或插件，请重启 Obsidian 使其生效。"
+            : "GSync: settings or plugins arrived from another device. Restart Obsidian to apply them.",
+          0
+        );
       }
       if (mode === "all" && r.skipped.length) {
-        new Notice(`Skipped ${r.skipped.length} file(s) over ${s.maxFileSizeMB} MB:\n${r.skipped.slice(0, 5).join("\n")}`, 15000);
+        new Notice(
+          this.isZh
+            ? `已跳过 ${r.skipped.length} 个超过 ${s.maxFileSizeMB} MB 大小上限的文件：\n${r.skipped.slice(0, 5).join("\n")}`
+            : `Skipped ${r.skipped.length} file(s) over ${s.maxFileSizeMB} MB:\n${r.skipped.slice(0, 5).join("\n")}`,
+          15000
+        );
       }
       if (r.warnings.length) console.warn("[gsync] warnings", r.warnings);
     } catch (e) {
-      this.setStatus("GSync: error");
+      this.setStatus(this.isZh ? "GDrive: 同步出错" : "GSync: error", "error");
       console.error("[gsync]", e);
-      new Notice(`GSync failed: ${(e as Error).message}`, 15000);
+      new Notice(
+        this.isZh ? `GDrive 同步失败：${(e as Error).message}` : `GSync failed: ${(e as Error).message}`,
+        15000
+      );
     } finally {
+      this.ribbonEl?.removeClass("gsync-ribbon-busy");
       this.progressNotice?.hide();
       this.progressNotice = null;
       this.activeProgress = null;
       if (this.syncInProgress) {
-        // Failed with an error (not a crash): nothing to resume-warn about.
         this.syncInProgress = false;
         await this.saveAll();
       }

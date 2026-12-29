@@ -14,6 +14,11 @@ export async function assertLocalUnchanged(adapter: DataAdapter, path: string, e
 
 export async function* readLocalChunks(adapter: DataAdapter, path: string, chunkSize = LOCAL_READ_CHUNK_SIZE): AsyncGenerator<ArrayBuffer> {
   assertTransferChunkBytes(chunkSize);
+  const streamAdapter = adapter as DataAdapter & { readLocalStream?: (p: string, chunkBytes: number) => AsyncGenerator<ArrayBuffer> };
+  if (typeof streamAdapter.readLocalStream === 'function') {
+    yield* streamAdapter.readLocalStream(path, chunkSize);
+    return;
+  }
   const before = await adapter.stat(path);
   if (!before || before.type !== 'file') throw new Error('Local file is missing');
   // Obsidian's Android adapter uses this resource URL for large binary reads too.

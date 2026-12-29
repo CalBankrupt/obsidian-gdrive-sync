@@ -376,7 +376,7 @@ export class DriveClient {
    */
   async listTree(
     rootId: string,
-    opts: { skip?: (path: string, isFolder: boolean) => boolean; progress?: (folders: number, items: number) => void } = {}
+    opts: { skip?: (path: string, isFolder: boolean) => boolean; progress?: (folders: number, items: number) => void; includeHidden?: boolean } = {}
   ): Promise<RemoteTree> {
     const files = new Map<string, RemoteFile>();
     const folders = new Map<string, string>([["", rootId]]);
@@ -391,9 +391,9 @@ export class DriveClient {
       items += children.length;
       opts.progress?.(listedFolders, items);
       for (const f of children) {
-        // Hidden files and folders (.obsidian, .git, .trash ...) are never part of note sync,
-        // so don't spend requests walking them. Settings sync lists the config folder itself.
-        if (f.name.startsWith(".")) continue;
+        // Hidden files and folders (.obsidian, .git, .trash ...) are skipped unless includeHidden is enabled;
+        // when includeHidden is enabled, opts.skip still protects .obsidian, .git, and .trash.
+        if (!opts.includeHidden && f.name.startsWith(".")) continue;
         const path = prefix ? `${prefix}/${f.name}` : f.name;
         const isFolder = f.mimeType === FOLDER_MIME;
         if (opts.skip?.(path, isFolder)) continue;

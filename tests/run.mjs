@@ -1,9 +1,10 @@
 import { build } from 'esbuild';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-const dir = await mkdtemp(join(tmpdir(), 'gsync-tests-'));
+const tmpRoot = resolve('.tmp-tests');
+await mkdir(tmpRoot, { recursive: true });
+const dir = await mkdtemp(join(tmpRoot, 'gsync-tests-'));
 try {
   // Each test file is bundled on its own, so platform mocks don't leak between files.
   const files = (await readdir('tests')).filter((f) => f.endsWith('.test.ts')).sort();

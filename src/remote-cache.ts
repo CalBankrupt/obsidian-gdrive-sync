@@ -41,7 +41,7 @@ export interface DriveChange {
 
 /** What the changes feed needs from DriveClient. */
 export interface ChangesClient {
-  listTree(rootId: string, opts: { skip?: (path: string, isFolder: boolean) => boolean; progress?: (folders: number, items: number) => void }): Promise<RemoteTree>;
+  listTree(rootId: string, opts: { skip?: (path: string, isFolder: boolean) => boolean; progress?: (folders: number, items: number) => void; includeHidden?: boolean }): Promise<RemoteTree>;
   changesUsable(rootId: string): Promise<{ usable: boolean; driveId?: string }>;
   startPageToken(driveId?: string): Promise<string>;
   listChanges(token: string, driveId?: string): Promise<{ changes: DriveChange[]; newStartPageToken: string }>;
@@ -65,7 +65,7 @@ const keep = (f: ChangedFile): RemoteFile => {
  * needed instead, or null when the cache is up to date. Folder changes (new, renamed, moved,
  * trashed) and two files at one path always need a full listing.
  */
-export function applyChanges(cache: RemoteCache, changes: DriveChange[], skip: (path: string, isFolder: boolean) => boolean): string | null {
+export function applyChanges(cache: RemoteCache, changes: DriveChange[], skip: (path: string, isFolder: boolean) => boolean, includeHidden = false): string | null {
   const folderPath = new Map<string, string>();
   for (const [path, id] of Object.entries(cache.folders)) folderPath.set(id, path);
   const filePath = new Map<string, string>();
@@ -107,7 +107,7 @@ export function applyChanges(cache: RemoteCache, changes: DriveChange[], skip: (
     }
     const dir = folderPath.get(parent) as string;
     const path = dir ? `${dir}/${file.name}` : file.name;
-    if (file.name.startsWith(".") || skip(path, false)) { forget(id); continue; }
+    if ((!includeHidden && file.name.startsWith(".")) || skip(path, false)) { forget(id); continue; }
     const other = cache.files[path];
     if (other && other.id !== id) return `two Drive files have the same path: ${path}`;
     forget(id);
@@ -150,6 +150,7 @@ export async function listRemote(
     key: string;
     filterKey: string;
     fullListing?: boolean;
+    includeHidden?: boolean;
     now?: number;
   }
 ): Promise<RemoteListing> {
@@ -158,7 +159,7 @@ export async function listRemote(
   const full = async (fullReason: string, usable: boolean, driveId?: string): Promise<RemoteListing> => {
     // The position is read before the listing, so changes made while listing are read next time.
     const token = usable && store ? await drive.startPageToken(driveId) : "";
-    const tree = await drive.listTree(rootId, { skip: opts.skip, progress: opts.progress });
+    const tree = await drive.listTree(rootId, { skip: opts.skip, progress: opts.progress, includeHidden: opts.includeHidden });
     const cacheable = usable && !!store && !tree.duplicates?.size;
     return {
       tree,
@@ -195,7 +196,7 @@ export async function listRemote(
     }
     throw e;
   }
-  const why = applyChanges(cache, feed.changes, opts.skip);
+  const why = applyChanges(cache, feed.changes, opts.skip, opts.includeHidden);
   if (why) return full(why, true, driveId);
   const tree = treeFromCache(cache);
   opts.progress?.(0, tree.files.size);

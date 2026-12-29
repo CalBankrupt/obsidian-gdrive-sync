@@ -1,11 +1,10 @@
 {
   "id": "gsync",
-  "name": "GSync",
+  "name": "GDrive 双向同步 (GSync CN)",
   "version": "1.2.0",
   "minAppVersion": "1.12.3",
-  "description": "Two-way sync between your vault and a Google Drive folder using the Google Drive API. Works on desktop and mobile.",
-  "author": "dg0988",
-  "authorUrl": "https://github.com/dg0988",
-  "isDesktopOnly": false,
-  "fundingUrl": "https://www.paypal.com/donate/?hosted_button_id=N8NVQRB353E2G"
+  "description": "Obsidian 与 Google Drive 直连双向同步插件（支持 .claude 等隐藏写作技能同步、只读差异预览、127.0.0.1 桌面回环授权与 Win/Linux 跨平台无头 CLI）。Two-way Google Drive sync for Obsidian & headless CLI.",
+  "author": "dg0988 (MIT) / CN Enhanced Edition",
+  "authorUrl": "https://github.com/dg0988/ObsidianGSync",
+  "isDesktopOnly": false
 }

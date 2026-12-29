@@ -120,11 +120,24 @@ export const RETIME_MAX_BYTES = 32 * 1024 * 1024;
 /** How far a file's time may differ from the time we just set and still count as ours. */
 export const RETIME_TIME_SLACK_MS = TIME_SLACK_MS;
 
-function parseExcludes(raw: string): string[] {
+export function parseExcludes(raw: string): string[] {
   return raw
     .split("\n")
     .map((s) => s.trim())
     .filter((s) => s && !s.startsWith("#"));
+}
+
+/** Normalize Windows `\` and redundant `/` separators into vault-relative POSIX paths. */
+export function normalizeVaultPath(path: string): string {
+  return path.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\/+|\/+$/g, "");
+}
+
+/** Internal VCS / trash / temp dot-entries that must never be synced even when syncDotFolders is enabled. */
+export const ALWAYS_EXCLUDED_DOTS = new Set([".git", ".trash", ".DS_Store", ".tmp-tests", ".gitsync-tmp"]);
+
+export function isDotPath(path: string): boolean {
+  const norm = path.includes("\\") ? normalizeVaultPath(path) : path;
+  return norm.split("/").some((seg) => seg.startsWith("."));
 }
 
 /**
@@ -135,19 +148,79 @@ function parseExcludes(raw: string): string[] {
  * Works for folder paths too: if a folder is excluded, so is everything in it, which lets the
  * Drive listing skip excluded folders without walking them.
  */
-export function isExcluded(path: string, rules: string[], configDir: string): boolean {
-  // Never touch the vault config folder (usually .obsidian, but user-configurable)
-  // or any hidden file/folder (.trash, .git ...) on either side.
-  if (configDir && (path === configDir || path.startsWith(configDir + "/"))) return true;
-  const segments = path.split("/");
-  if (segments.some((seg) => seg.startsWith("."))) return true;
+export function isExcluded(path: string, rules: string[], configDir: string, allowDotFiles = false): boolean {
+  const norm = path.includes("\\") ? normalizeVaultPath(path) : path;
+  const normConfig = configDir && configDir.includes("\\") ? normalizeVaultPath(configDir) : configDir;
+  // Never touch the vault config folder (usually .obsidian, handled separately by config-sync)
+  // or VCS/trash folders (.git, .trash ...). Other dot-folders (e.g. .claude/skills) sync when allowDotFiles is true.
+  if (normConfig && (norm === normConfig || norm.startsWith(normConfig + "/"))) return true;
+  const segments = norm.split("/");
+  if (segments.some((seg) => ALWAYS_EXCLUDED_DOTS.has(seg))) return true;
+  if (!allowDotFiles && segments.some((seg) => seg.startsWith("."))) return true;
   return rules.some((r) => {
-    if (r.startsWith("*.")) return path.toLowerCase().endsWith(r.slice(1).toLowerCase());
-    const anchored = r.replace(/^\/+|\/+$/g, "");
+    const rule = r.includes("\\") ? r.replace(/\\/g, "/") : r;
+    if (rule.startsWith("*.")) return norm.toLowerCase().endsWith(rule.slice(1).toLowerCase());
+    const anchored = rule.replace(/^\/+|\/+$/g, "");
     if (!anchored) return false;
-    if (r.startsWith("/") || anchored.includes("/")) return path === anchored || path.startsWith(anchored + "/");
+    if (rule.startsWith("/") || anchored.includes("/")) return norm === anchored || norm.startsWith(anchored + "/");
     return segments.includes(anchored);
   });
+}
+
+/**
+ * Collects all in-scope local files. Uses Obsidian's fast `vault.getFiles()` for standard files,
+ * and when `allowDotFiles` is enabled also walks dot-directories (like `.claude/skills/`) via `vault.adapter.list`.
+ */
+export async function collectLocalFiles(
+  vault: App["vault"],
+  inScope: (path: string) => boolean,
+  rules: string[],
+  configDir: string,
+  allowDotFiles: boolean,
+  prefix = ""
+): Promise<Map<string, TFile>> {
+  const local = new Map<string, TFile>();
+  for (const f of vault.getFiles()) {
+    const norm = f.path.includes("\\") ? normalizeVaultPath(f.path) : f.path;
+    const file = norm === f.path ? f : Object.assign(new TFile(), f, { path: norm });
+    if (inScope(norm) && !isExcluded(norm, rules, configDir, allowDotFiles)) {
+      local.set(norm, file);
+    }
+  }
+  if (allowDotFiles && typeof vault.adapter.list === "function") {
+    const walk = async (dir: string, insideDot: boolean) => {
+      let listed: { files: string[]; folders: string[] };
+      try {
+        listed = await vault.adapter.list(dir);
+      } catch {
+        return;
+      }
+      for (const rawFile of listed.files) {
+        const p = normalizeVaultPath(rawFile);
+        if (!p) continue;
+        const name = p.slice(p.lastIndexOf("/") + 1);
+        if ((insideDot || name.startsWith(".")) && !local.has(p) && inScope(p) && !isExcluded(p, rules, configDir, true)) {
+          const st = await vault.adapter.stat(p);
+          if (st && st.type === "file") {
+            local.set(p, Object.assign(new TFile(), { path: p, name, stat: { mtime: st.mtime, size: st.size, ctime: st.ctime } }));
+          }
+        }
+      }
+      for (const rawFolder of listed.folders) {
+        const d = normalizeVaultPath(rawFolder);
+        const name = d.slice(d.lastIndexOf("/") + 1);
+        if (!name || d === configDir || ALWAYS_EXCLUDED_DOTS.has(name)) continue;
+        if (isExcluded(d, rules, configDir, true)) continue;
+        const nextDot = insideDot || name.startsWith(".");
+        if (!prefix || underPrefix(d, prefix) || underPrefix(prefix, d)) {
+          await walk(d, nextDot);
+        }
+      }
+    };
+    const normPrefix = prefix ? normalizeVaultPath(prefix) : "";
+    await walk(normPrefix, normPrefix ? isDotPath(normPrefix) : false);
+  }
+  return local;
 }
 
 function sameBytes(a: ArrayBuffer, b: ArrayBuffer): boolean {
@@ -172,7 +245,9 @@ function conflictPath(path: string): string {
 }
 
 export function underPrefix(path: string, prefix: string): boolean {
-  return !prefix || path === prefix || path.startsWith(prefix + "/");
+  const p = path.includes("\\") ? normalizeVaultPath(path) : path;
+  const pre = prefix.includes("\\") ? normalizeVaultPath(prefix) : prefix;
+  return !pre || p === pre || p.startsWith(pre + "/");
 }
 
 export const CREATED_TIMES_STOPPED_WARNING =
@@ -195,7 +270,7 @@ export async function runSync(
 ): Promise<SyncResult> {
   const vault = app.vault;
   const res: SyncResult = { uploaded: 0, downloaded: 0, retimed: 0, deletedLocal: 0, deletedRemote: 0, conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [] };
-  const prefix = scope.localPrefix.replace(/^\/+|\/+$/g, "");
+  const prefix = normalizeVaultPath(scope.localPrefix);
   const inScope = (path: string) => underPrefix(path, prefix) && !scope.otherPrefixes.some((o) => o && underPrefix(path, o));
   /** Vault path -> path inside the Drive folder. */
   const toRemote = (path: string) => (prefix ? path.slice(prefix.length + 1) : path);
@@ -203,8 +278,63 @@ export async function runSync(
   const maxBytes = Math.max(0, settings.maxFileSizeMB) * 1024 * 1024;
   const rules = parseExcludes(settings.excludes);
   const configDir = vault.configDir;
+  const allowDotFiles = !!settings.syncDotFolders;
+  const creatingAdapterDir = new Map<string, Promise<void>>();
+  const ensureAdapterParent = async (path: string) => {
+    const parts = path.split("/").slice(0, -1);
+    let cur = "";
+    for (const p of parts) {
+      cur = cur ? `${cur}/${p}` : p;
+      const key = cur;
+      if (await vault.adapter.exists(key)) continue;
+      let pending = creatingAdapterDir.get(key);
+      if (!pending) {
+        pending = vault.adapter.mkdir(key).catch(async (e: unknown) => {
+          if (!(await vault.adapter.exists(key))) throw e;
+        }).finally(() => creatingAdapterDir.delete(key));
+        creatingAdapterDir.set(key, pending);
+      }
+      await pending;
+    }
+  };
+  const readLocalBinary = async (path: string, fileHint?: TFile): Promise<ArrayBuffer> => {
+    if (!isDotPath(path)) {
+      const f = vault.getAbstractFileByPath(path);
+      if (f instanceof TFile) return vault.readBinary(f);
+      if (fileHint instanceof TFile) return vault.readBinary(fileHint);
+    }
+    return vault.adapter.readBinary(path);
+  };
+  const trashLocalFile = async (path: string, l: TFile) => {
+    if (!isDotPath(path) && vault.getAbstractFileByPath(path) instanceof TFile) {
+      await app.fileManager.trashFile(l);
+      return;
+    }
+    const ad = vault.adapter as Partial<typeof vault.adapter>;
+    if (typeof ad.trashLocal === "function") {
+      await ad.trashLocal(path);
+      return;
+    }
+    if (typeof ad.rename === "function" && typeof ad.mkdir === "function" && typeof ad.exists === "function") {
+      let dest = `.trash/${path}`;
+      if (await ad.exists(dest)) dest = `.trash/${path}.${Date.now()}`;
+      await ensureAdapterParent(dest);
+      await ad.rename(path, dest);
+      return;
+    }
+    if (typeof ad.remove === "function") {
+      await ad.remove(path);
+      return;
+    }
+    await app.fileManager.trashFile(l);
+  };
   // Names with invisible format characters are written through the vault (GitHub issue #14).
   const vaultWrite = async (path: string, data: ArrayBuffer) => {
+    if (isDotPath(path)) {
+      await ensureAdapterParent(path);
+      await vault.adapter.writeBinary(path, data);
+      return;
+    }
     const existing = vault.getAbstractFileByPath(path);
     if (existing instanceof TFile) await vault.modifyBinary(existing, data);
     else {
@@ -225,13 +355,14 @@ export async function runSync(
   const listing = await listRemote(drive, rootId, {
     skip: (rel) => {
       const path = toVault(rel);
-      return isExcluded(path, rules, configDir) || !inScope(path);
+      return isExcluded(path, rules, configDir, allowDotFiles) || !inScope(path);
     },
     progress: hooks.scanning,
     store: options.remoteCache,
     key: options.cacheKey ?? "main",
-    filterKey: JSON.stringify([prefix, [...scope.otherPrefixes].sort(), rules, configDir]),
+    filterKey: JSON.stringify([prefix, [...scope.otherPrefixes].sort(), rules, configDir, allowDotFiles]),
     fullListing: options.fullListing,
+    includeHidden: allowDotFiles,
   });
   const listed: RemoteTree = listing.tree;
   res.listing = listing.incremental ? "changes" : "full";
@@ -253,8 +384,7 @@ export async function runSync(
   const listedIds = new Set<string>([...tree.files.values(), ...[...(listed.duplicates?.values() ?? [])].flat()].map((f) => f.id));
   const treeFolderIds = new Set<string>(tree.folders.values());
 
-  const local = new Map<string, TFile>();
-  for (const f of vault.getFiles()) if (inScope(f.path) && !isExcluded(f.path, rules, configDir)) local.set(f.path, f);
+  const local = await collectLocalFiles(vault, inScope, rules, configDir, allowDotFiles, prefix);
   const remote = tree.files;
 
   // ---- helpers ------------------------------------------------------------
@@ -352,11 +482,16 @@ export async function runSync(
     if (mtime !== undefined) times.mtime = mtime;
     if (ctime !== undefined) times.ctime = ctime;
     const options = Object.keys(times).length ? times : undefined;
-    const existing = vault.getAbstractFileByPath(path);
-    if (existing instanceof TFile) await vault.modifyBinary(existing, data, options);
-    else {
-      await ensureLocalParent(path);
-      await vault.createBinary(path, data, options);
+    if (isDotPath(path)) {
+      await ensureAdapterParent(path);
+      await vault.adapter.writeBinary(path, data, options);
+    } else {
+      const existing = vault.getAbstractFileByPath(path);
+      if (existing instanceof TFile) await vault.modifyBinary(existing, data, options);
+      else {
+        await ensureLocalParent(path);
+        await vault.createBinary(path, data, options);
+      }
     }
     if (ctime !== undefined) ctimeNotes.set(path, "tried");
   };
@@ -418,12 +553,13 @@ export async function runSync(
     if (scope.readOnly) throw new Error("Read-only folder: uploads are not allowed");
     if (!android) {
       hooks.transfer?.({ phase: "upload", path });
-      const file = vault.getAbstractFileByPath(path);
-      if (!(file instanceof TFile)) throw new Error("Local file missing");
+      const dot = isDotPath(path);
+      const file = dot ? null : vault.getAbstractFileByPath(path);
+      if (!dot && !(file instanceof TFile)) throw new Error("Local file missing");
       // Read the time from disk around the read, so the time sent belongs to the bytes sent.
       const before = await vault.adapter.stat(path);
       if (!before || before.type !== "file") throw new Error("Local file missing");
-      const data = await vault.readBinary(file);
+      const data = file instanceof TFile ? await vault.readBinary(file) : await vault.adapter.readBinary(path);
       await assertLocalUnchanged(vault.adapter, path, before);
       const modifiedTime = msToDriveTime(before.mtime);
       // The earlier created time wins, so Drive's earlier one is kept.
@@ -520,7 +656,7 @@ export async function runSync(
     // close to now, the check after the write could not tell the edit apart: try a later sync.
     if (Math.abs(mtimeToWrite - Date.now()) <= RETIME_TIME_SLACK_MS) return false;
 
-    const data = await vault.readBinary(l);
+    const data = await readLocalBinary(path, l);
     await assertLocalUnchanged(vault.adapter, path, expected);
     hooks.transfer?.({ phase: "install", path });
     await writeLocal(path, data, mtimeToWrite, ctime);
@@ -659,7 +795,7 @@ export async function runSync(
         if (gone === "missed") { res.errors.push(`${path}: ${MISSED}`); return; }
         if (gone === "gone" && waitBeforeDelete(s)) { waiting++; return; }
         if (gone === "gone" || gone === "renamed") {
-          await app.fileManager.trashFile(l); // removed in Drive -> remove here
+          await trashLocalFile(path, l); // removed in Drive -> remove here
           delete state[path];
           res.deletedLocal++;
           return;
@@ -719,7 +855,7 @@ export async function runSync(
       } finally { await staged.dispose(); }
     }
     hooks.transfer?.({ phase: equal === undefined ? "compare" : "download", path });
-    const [ld, rd] = await Promise.all([vault.readBinary(l), drive.download(r.id)]);
+    const [ld, rd] = await Promise.all([readLocalBinary(path, l), drive.download(r.id)]);
     await assertLocalUnchanged(vault.adapter, path, expected);
     if (equal === undefined && sameBytes(ld, rd)) {
       await record(path, r, expected);
@@ -789,7 +925,7 @@ export async function runSync(
   if (settings.propagateDeletes) {
     for (const path of paths) {
       const s = state[path];
-      if (!s || isExcluded(path, rules, configDir)) continue;
+      if (!s || isExcluded(path, rules, configDir, allowDotFiles)) continue;
       const l = local.get(path), r = remote.get(path);
       if (maxBytes > 0 && ((l && l.stat.size > maxBytes) || (r && Number(r.size ?? 0) > maxBytes))) continue;
       if (l && !r) plannedLocal++;
@@ -812,7 +948,7 @@ export async function runSync(
 
   /** Sync one path. Errors are kept per file, so one bad file doesn't stop the others. */
   const syncPath = async (path: string): Promise<void> => {
-    if (isExcluded(path, rules, configDir)) return;
+    if (isExcluded(path, rules, configDir, allowDotFiles)) return;
     if (android?.blockedPaths.has(path)) {
       res.errors.push(`${path}: interrupted transfer needs recovery before syncing`);
       return;
@@ -862,7 +998,7 @@ export async function runSync(
           if (gone === "gone" && waitBeforeDelete(s)) { waiting++; return; }
         }
         if (gone === "gone" || gone === "renamed") {
-          await app.fileManager.trashFile(l); // deleted in Drive -> delete here
+          await trashLocalFile(path, l); // deleted in Drive -> delete here
           delete state[path];
           res.deletedLocal++;
         } else if (gone === "missed") {
