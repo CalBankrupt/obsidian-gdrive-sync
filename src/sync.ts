@@ -167,6 +167,35 @@ export function isExcluded(path: string, rules: string[], configDir: string, all
   });
 }
 
+function createVirtualTFile(
+  vault: App["vault"],
+  path: string,
+  stat: { mtime: number; size: number; ctime: number },
+  base?: TFile
+): TFile {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  const basename = dot > 0 ? name.slice(0, dot) : name;
+  const extension = dot > 0 ? name.slice(dot + 1) : "";
+  // Avoid invoking Obsidian's real TFile constructor (new TFile() requires (vault, path) and calls path.lastIndexOf()).
+  const proto = typeof TFile === "function" && TFile.prototype ? TFile.prototype : Object.prototype;
+  const file = Object.create(proto) as TFile;
+  if (base) {
+    Object.defineProperties(file, Object.getOwnPropertyDescriptors(base));
+  }
+  const defineField = (key: string, value: unknown) => {
+    Object.defineProperty(file, key, { value, writable: true, enumerable: true, configurable: true });
+  };
+  defineField("vault", vault);
+  defineField("path", path);
+  defineField("name", name);
+  defineField("basename", basename);
+  defineField("extension", extension);
+  defineField("parent", base?.parent ?? null);
+  defineField("stat", stat);
+  return file;
+}
+
 /**
  * Collects all in-scope local files. Uses Obsidian's fast `vault.getFiles()` for standard files,
  * and when `allowDotFiles` is enabled also walks dot-directories (like `.claude/skills/`) via `vault.adapter.list`.
@@ -182,7 +211,7 @@ export async function collectLocalFiles(
   const local = new Map<string, TFile>();
   for (const f of vault.getFiles()) {
     const norm = f.path.includes("\\") ? normalizeVaultPath(f.path) : f.path;
-    const file = norm === f.path ? f : Object.assign(new TFile(), f, { path: norm });
+    const file = norm === f.path ? f : createVirtualTFile(vault, norm, f.stat, f);
     if (inScope(norm) && !isExcluded(norm, rules, configDir, allowDotFiles)) {
       local.set(norm, file);
     }
@@ -202,7 +231,7 @@ export async function collectLocalFiles(
         if ((insideDot || name.startsWith(".")) && !local.has(p) && inScope(p) && !isExcluded(p, rules, configDir, true)) {
           const st = await vault.adapter.stat(p);
           if (st && st.type === "file") {
-            local.set(p, Object.assign(new TFile(), { path: p, name, stat: { mtime: st.mtime, size: st.size, ctime: st.ctime } }));
+            local.set(p, createVirtualTFile(vault, p, { mtime: st.mtime, size: st.size, ctime: st.ctime }));
           }
         }
       }

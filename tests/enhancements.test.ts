@@ -83,7 +83,7 @@ function createMockVault(
   };
 
   const tfile = (p: string) =>
-    Object.assign(new TFile(), {
+    Object.assign(Object.create(TFile.prototype) as TFile, {
       path: p,
       name: p.slice(p.lastIndexOf("/") + 1),
       stat: stat(p),
@@ -1310,4 +1310,33 @@ test("Windows '\\' 与 Linux '/' 跨平台路径归一化及简体中文进度�
   prog.transfer({ phase: "upload", path: "小说正文/第一章.md", bytes: 1048576, total: 2097152 });
   now = 1000;
   assert.match(prog.text(), /GDrive 同步：已检查 1\/5 项\n↑ 正在上传: 小说正文\/第一章\.md\n1\.0 \/ 2\.0 MiB · 50%/);
+});
+
+test("regression: checkSyncPlan & runSync never invoke new TFile() without arguments (real Obsidian 1.13.x compat)", async () => {
+  const v = createMockVault(
+    {
+      "小说正文/第一章.md": "正文内容",
+      "设定\\飞船.md": "设定内容",
+      ".claude/skills/V4_Workflow_Guardrails/SKILL.md": "技能内容",
+    },
+    { windowsSeparatorsInList: true }
+  );
+  const d = createMockDrive({}, { rootExists: false });
+  const state: SyncState = {};
+  const g = globalThis as { __strictTFileCtor?: boolean };
+  g.__strictTFileCtor = true;
+  try {
+    const plan = await checkSyncPlan(v.app as never, d.drive as never, makeSettings(), state);
+    assert.equal(plan.ok, true, plan.error ?? "");
+    assert.equal(plan.state, "ahead");
+    assert.deepEqual(
+      plan.items.map((i) => i.path),
+      [".claude/skills/V4_Workflow_Guardrails/SKILL.md", "小说正文/第一章.md", "设定/飞船.md"]
+    );
+    const syncRes = await runSync(v.app as never, d.drive as never, makeSettings(), state, noopHooks);
+    assert.deepEqual(syncRes.errors, []);
+    assert.equal(syncRes.uploaded, 3);
+  } finally {
+    delete g.__strictTFileCtor;
+  }
 });

@@ -1,5 +1,18 @@
 export const Platform = { isAndroidApp: true };
-export class TFile {}
+export class TFile {
+  path = '';
+  name = '';
+  stat: { mtime: number; size: number; ctime: number } = { mtime: 0, size: 0, ctime: 0 };
+  parent: unknown = null;
+  constructor(_vault?: unknown, path?: string) {
+    if ((globalThis as { __strictTFileCtor?: boolean }).__strictTFileCtor) {
+      // Mirror real Obsidian's TFile constructor: crashes with TypeError when path is undefined.
+      const idx = (path as string).lastIndexOf('/');
+      this.path = path as string;
+      this.name = idx >= 0 ? (path as string).slice(idx + 1) : (path as string);
+    }
+  }
+}
 export const requestUrl = (options: unknown) => (globalThis as any).requestUrlMock(options);
 export class Notice {}
 

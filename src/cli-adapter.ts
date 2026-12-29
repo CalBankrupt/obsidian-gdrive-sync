@@ -455,7 +455,8 @@ export class CliVault {
   private buildTFile(relPath: string, st: { ctime: number; mtime: number; size: number }): TFile {
     const name = relPath.slice(relPath.lastIndexOf("/") + 1);
     const { basename, extension } = parseFileNameParts(name);
-    return Object.assign(new TFile(), {
+    const proto = typeof TFile === "function" && TFile.prototype ? TFile.prototype : Object.prototype;
+    return Object.assign(Object.create(proto) as TFile, {
       vault: this as unknown as Vault,
       path: relPath,
       name,
