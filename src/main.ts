@@ -662,8 +662,13 @@ export default class GSyncPlugin extends Plugin {
     }
   }
 
-  private setStatus(text: string, stateClass?: string) {
+  private setStatus(text: string, stateClass?: string, tooltip?: string) {
     if (typeof this.statusEl?.setText === "function") this.statusEl.setText(text);
+    if (typeof this.statusEl?.setAttribute === "function") {
+      const tip = tooltip ?? (this.isZh ? "点击打开 Google Drive 双向同步与差异检查面板" : "Click to open Google Drive sync panel");
+      this.statusEl.setAttribute("aria-label", tip);
+      this.statusEl.setAttribute("title", tip);
+    }
     if (typeof this.statusEl?.removeClass === "function") {
       for (const cls of ["gsync-state-latest", "gsync-state-stale", "gsync-state-ahead", "gsync-state-diverged", "gsync-state-conflict", "gsync-state-error"]) {
         this.statusEl.removeClass(cls);
@@ -692,9 +697,9 @@ export default class GSyncPlugin extends Plugin {
     const now = performance.now();
     if (!force && now - this.progressLastPaint < 250) return;
     this.progressLastPaint = now;
-    const text = this.activeProgress.text();
-    this.setStatus(text.replace(/\n/g, " · "));
-    if (this.progressNotice) this.progressNotice.setMessage(text);
+    const fullText = this.activeProgress.text();
+    this.setStatus(this.activeProgress.statusBarText(), undefined, fullText);
+    if (this.progressNotice) this.progressNotice.setMessage(fullText);
     else if (showNotice && Platform.isMobile) this.showSyncProgress();
   }
 

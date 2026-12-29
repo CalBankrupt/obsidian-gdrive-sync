@@ -82,4 +82,35 @@ export class SyncProgress {
     }
     return lines.join('\n');
   }
+  /** Compact single-line text for Obsidian's bottom status bar (never embeds full file paths). */
+  statusBarText(): string {
+    const scan = this.scanned;
+    const p = this.current;
+    if (this.locale === 'zh') {
+      const base = this.stage === 'settings'
+        ? (!this.total ? 'GDrive: 配置检查…' : `GDrive: 配置 ${this.done}/${this.total}`)
+        : this.total ? `GDrive: ${this.done}/${this.total}`
+        : scan ? `GDrive: 扫描 ${scan.folders}/${scan.items}`
+        : 'GDrive: 准备中…';
+      if (!p) return base;
+      const shortPhase = { download: '↓', upload: '↑', compare: '比对', install: '写入', hash: '校验' }[p.phase];
+      if ((p.phase === 'download' || p.phase === 'upload') && p.bytes !== undefined && p.total !== undefined && Number.isFinite(p.bytes) && Number.isFinite(p.total) && p.total > 0) {
+        const percent = Math.min(100, Math.floor(p.bytes * 100 / p.total));
+        return `${base} ${shortPhase}${percent}%`;
+      }
+      return `${base} · ${shortPhase}`;
+    }
+    const base = this.stage === 'settings'
+      ? (!this.total ? 'GSync: settings…' : `GSync: cfg ${this.done}/${this.total}`)
+      : this.total ? `GSync: ${this.done}/${this.total}`
+      : scan ? `GSync: scan ${scan.folders}/${scan.items}`
+      : 'GSync: preparing…';
+    if (!p) return base;
+    const shortPhase = { download: '↓', upload: '↑', compare: 'cmp', install: 'save', hash: 'hash' }[p.phase];
+    if ((p.phase === 'download' || p.phase === 'upload') && p.bytes !== undefined && p.total !== undefined && Number.isFinite(p.bytes) && Number.isFinite(p.total) && p.total > 0) {
+      const percent = Math.min(100, Math.floor(p.bytes * 100 / p.total));
+      return `${base} ${shortPhase}${percent}%`;
+    }
+    return `${base} · ${shortPhase}`;
+  }
 }

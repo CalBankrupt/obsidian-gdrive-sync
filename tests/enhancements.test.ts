@@ -1310,6 +1310,19 @@ test("Windows '\\' 与 Linux '/' 跨平台路径归一化及简体中文进度�
   prog.transfer({ phase: "upload", path: "小说正文/第一章.md", bytes: 1048576, total: 2097152 });
   now = 1000;
   assert.match(prog.text(), /GDrive 同步：已检查 1\/5 项\n↑ 正在上传: 小说正文\/第一章\.md\n1\.0 \/ 2\.0 MiB · 50%/);
+  assert.equal(prog.statusBarText(), "GDrive: 1/5 ↑50%");
+
+  // 超长中文路径不得进入底部状态栏短文案，避免撑破 Obsidian 状态栏遮挡设置按钮
+  prog.files(411, 1926);
+  prog.transfer({
+    phase: "hash",
+    path: "backup/2026-12-02_095500_聚变超导路径重构前/设定/科技/能源/场反位形聚变 FRC.md",
+    bytes: 0,
+    total: 1024,
+  });
+  assert.equal(prog.statusBarText(), "GDrive: 411/1926 · 校验");
+  assert.ok(!prog.statusBarText().includes("backup/"));
+  assert.ok(prog.text().includes("场反位形聚变 FRC.md"));
 });
 
 test("regression: checkSyncPlan & runSync never invoke new TFile() without arguments (real Obsidian 1.13.x compat)", async () => {

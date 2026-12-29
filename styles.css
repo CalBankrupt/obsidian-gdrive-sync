@@ -15,6 +15,12 @@
   cursor: pointer;
   user-select: none;
   transition: opacity 0.15s ease;
+  display: inline-block;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
 }
 
 .gsync-statusbar-btn:hover {
