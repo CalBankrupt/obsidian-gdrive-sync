@@ -406,6 +406,11 @@ export class GSyncSettingTab extends PluginSettingTab {
         })
     );
     actionRow.addButton((b) =>
+      b.setButtonText("⚡ 瞬时同步当前笔记").onClick(() => {
+        void this.plugin.syncCurrentFile?.();
+      })
+    );
+    actionRow.addButton((b) =>
       b.setButtonText("📋 上次同步报告").onClick(() => {
         this.plugin.showLastReport?.();
       })
@@ -634,6 +639,14 @@ export class GSyncSettingTab extends PluginSettingTab {
     this.settingsSyncSectionZh(containerEl);
 
     new Setting(containerEl).setName("维护与重置").setHeading();
+    new Setting(containerEl)
+      .setName("检查并清理云端重复副本（加速全量扫描 & 释放空间）")
+      .setDesc("若历史多设备同步在 Google Drive 中产生了同名重复文件夹或完全一致的重复文件，可先只读预览清单，确认后仅将 MD5 完全一致的冗余副本与已清空的重复目录移入云端回收站（30 天可恢复），绝不触碰内容不同的文件。")
+      .addButton((b) =>
+        b.setButtonText("🧹 扫描云端重复项").onClick(() => {
+          this.plugin.openDedupeModal?.();
+        })
+      );
     new Setting(containerEl)
       .setName("重置本地同步状态基线")
       .setDesc("清空已记录的历史同步快照。下次同步将按文件内容校验和重新逐一比对合并，不会触发任何删除操作。")

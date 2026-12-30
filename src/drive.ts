@@ -30,6 +30,8 @@ export interface RemoteTree {
   warnings: string[];
   /** Extra Drive files with the same path as one in `files` (same name in one folder, or in two folders with the same name). */
   duplicates?: Map<string, RemoteFile[]>;
+  /** Secondary duplicate Drive folder ids -> vault-relative folder path, kept so incremental Changes API watches both folders. */
+  extraFolders?: Map<string, string>;
 }
 
 /** What Drive says about one file, asked directly rather than through a folder listing. */
@@ -376,14 +378,21 @@ export class DriveClient {
    */
   async listTree(
     rootId: string,
-    opts: { skip?: (path: string, isFolder: boolean) => boolean; progress?: (folders: number, items: number) => void; includeHidden?: boolean } = {}
+    opts: {
+      skip?: (path: string, isFolder: boolean) => boolean;
+      progress?: (folders: number, items: number) => void;
+      includeHidden?: boolean;
+      concurrency?: number;
+    } = {}
   ): Promise<RemoteTree> {
     const files = new Map<string, RemoteFile>();
     const folders = new Map<string, string>([["", rootId]]);
     const duplicates = new Map<string, RemoteFile[]>();
+    const extraFolders = new Map<string, string>();
     const visited = new Set<string>([rootId]);
     const warnings: string[] = [];
     const queue: [string, string][] = [["", rootId]];
+    const maxConcurrency = Math.max(1, Math.min(16, Math.floor(opts.concurrency ?? LIST_CONCURRENCY)));
     let listedFolders = 0, items = 0;
     const visit = async (prefix: string, id: string) => {
       const children = await this.listChildren(id);
@@ -404,6 +413,7 @@ export class DriveClient {
           else if (folders.get(path) !== f.id) {
             // Two Drive folders with the same name: list both, so files in the second one don't
             // look deleted. New files go to the first one found.
+            extraFolders.set(f.id, path);
             warnings.push(`Two Drive folders have the same path; GSync reads both: ${path}`);
           }
           if (!visited.has(f.id)) {
@@ -423,7 +433,7 @@ export class DriveClient {
     // A few folders at a time: much faster for big trees, gentle on Drive's rate limits.
     const running = new Set<Promise<void>>();
     while (queue.length || running.size) {
-      while (queue.length && running.size < LIST_CONCURRENCY) {
+      while (queue.length && running.size < maxConcurrency) {
         const [prefix, id] = queue.shift() as [string, string];
         const task: Promise<void> = visit(prefix, id).finally(() => running.delete(task));
         running.add(task);
@@ -436,7 +446,7 @@ export class DriveClient {
         throw e;
       }
     }
-    return { files, folders, warnings, duplicates };
+    return { files, folders, warnings, duplicates, extraFolders };
   }
 
   downloadChunks(file: RemoteFile, onProgress?: ByteProgress, chunkSize?: number): AsyncGenerator<ArrayBuffer> {

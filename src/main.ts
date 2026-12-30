@@ -18,6 +18,7 @@ import { cleanPath, DEFAULT_SETTINGS, GSyncSettings, GSyncSettingTab } from "./s
 import { CacheStore, RemoteCache } from "./remote-cache";
 import { ALWAYS_EXCLUDED_DOTS, runSync, SyncOptions, SyncResult, SyncScope, SyncState, syncWideWarnings, underPrefix } from "./sync";
 import { ACTION_LABELS_ZH, checkSyncPlan, STATE_BADGES_ZH, SyncPlanReport } from "./check-plan";
+import { dedupeDriveFolder, DedupeReport, syncSingleFile } from "./fast-actions";
 import { ConfigSyncResult, DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
 import { compactNotice, isNoticeMode, reportSections, settingsNeedAttention, settingsSummary, SyncReport } from "./sync-report";
 import { GSYNC_API_VERSION, GSyncApi, GSyncFolder, TeamsExtension } from "./api";
@@ -183,6 +184,12 @@ class SyncControlModal extends Modal {
     const syncBtn = actions.createEl("button", { text: "🔄 立即双向同步", cls: "mod-cta" });
     onBtnClick(syncBtn, () => void this.runSyncAction(false));
 
+    const currentBtn = actions.createEl("button", { text: "⚡ 瞬时同步当前笔记" });
+    onBtnClick(currentBtn, () => {
+      this.close();
+      void this.plugin.syncCurrentFile();
+    });
+
     if (this.report?.holdDeletions) {
       const allowDelBtn = actions.createEl("button", {
         text: "⚠ 允许本次超限删除并同步",
@@ -214,6 +221,168 @@ class SyncControlModal extends Modal {
             : "gsync-badge-del";
         row.createSpan({ text: ACTION_LABELS_ZH[item.action], cls: `gsync-diff-tag ${tagCls}` });
         row.createSpan({ text: item.path });
+      }
+    }
+  }
+}
+
+/**
+ * 🧹 安全清理 Google Drive 历史重复副本与空重复目录（先只读预览，确认后仅移入 30 天可恢复回收站）。
+ */
+class DedupeModal extends Modal {
+  private report: DedupeReport | null = null;
+  private busy = false;
+  private errorMsg = "";
+
+  constructor(app: App, private plugin: GSyncPlugin) {
+    super(app);
+  }
+
+  onOpen() {
+    if (typeof this.setTitle === "function") {
+      this.setTitle("Google Drive 云端重复副本检查与清理");
+    }
+    this.render();
+    void this.runScan(true);
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+
+  private async runScan(dryRun: boolean) {
+    if (this.busy) return;
+    this.busy = true;
+    this.errorMsg = "";
+    this.render(dryRun ? "正在只读扫描云端目录中的重复副本与重复文件夹…" : "正在将 MD5 完全一致的重复副本与空重复目录移入云端回收站…");
+    try {
+      this.report = await this.plugin.runDedupe(dryRun, (msg) => {
+        if (this.busy) this.render(msg);
+      });
+    } catch (e) {
+      this.errorMsg = (e as Error).message;
+    } finally {
+      this.busy = false;
+      this.render();
+    }
+  }
+
+  private render(busyMessage?: string) {
+    const { contentEl } = this;
+    contentEl.empty();
+
+    const s = this.plugin.settings;
+    if (!s.clientId || !s.clientSecret || !s.refreshToken) {
+      contentEl.createEl("p", {
+        text: "⚠ 尚未完成 Google Drive 登录授权，请先在插件设置中填写 OAuth 凭据并登录。",
+      });
+      return;
+    }
+
+    const box = contentEl.createDiv({ cls: "gsync-modal-summary" });
+    const header = box.createDiv({ cls: "gsync-modal-summary-header" });
+    if (busyMessage) {
+      header.createSpan({ text: `🔄 ${busyMessage}` });
+    } else if (this.errorMsg) {
+      header.createSpan({ text: `✗ 扫描失败：${this.errorMsg}`, cls: "gsync-state-error" });
+    } else if (!this.report) {
+      header.createSpan({ text: `云端目录：${s.remoteFolder}` });
+    } else if (this.report.dryRun) {
+      const hasDup = this.report.identicalDuplicateFiles > 0 || this.report.duplicateFoldersFound > 0;
+      header.createSpan({
+        text: hasDup ? "⚠ 发现历史重复副本 / 重复文件夹" : "✓ 云端目录非常干净，未发现重复项",
+        cls: hasDup ? "gsync-state-ahead" : "gsync-state-latest",
+      });
+      header.createSpan({
+        text: `${(this.report.elapsedMs / 1000).toFixed(1)}s`,
+        cls: "gsync-badge",
+      });
+    } else {
+      header.createSpan({
+        text: `✓ 清理完成：已将 ${this.report.trashedFiles} 个完全相同副本、${this.report.trashedEmptyFolders} 个空重复目录移入回收站`,
+        cls: "gsync-state-latest",
+      });
+      header.createSpan({
+        text: `${(this.report.elapsedMs / 1000).toFixed(1)}s`,
+        cls: "gsync-badge",
+      });
+    }
+
+    if (this.report && !busyMessage) {
+      const r = this.report;
+      box.createDiv({
+        text: `扫描目录 ${r.scannedFolders} 个 · 文件 ${r.scannedFiles} 个 · 安全承诺：仅清理 MD5 字节完全一致的冗余副本与已清空的重复目录，且全部移入 Google Drive 回收站（30 天内可随时还原），内容不同的文件绝不触碰。`,
+        cls: "gsync-modal-counts",
+      });
+      const badges = box.createDiv({ cls: "gsync-modal-counts gsync-modal-badges" });
+      badges.createSpan({
+        text: r.dryRun ? `📄 可清理相同副本 ${r.identicalDuplicateFiles}` : `🗑 已移入回收站文件 ${r.trashedFiles}`,
+        cls: r.identicalDuplicateFiles > 0 ? "gsync-badge gsync-badge-up" : "gsync-badge gsync-badge-ok",
+      });
+      badges.createSpan({
+        text: r.dryRun ? `📁 重复文件夹 ${r.duplicateFoldersFound}` : `📁 已清理空目录 ${r.trashedEmptyFolders}`,
+        cls: r.duplicateFoldersFound > 0 ? "gsync-badge gsync-badge-up" : "gsync-badge gsync-badge-ok",
+      });
+      if (r.skippedDifferentContent.length > 0) {
+        badges.createSpan({
+          text: `🛡 内容不同已跳过保护 ${r.skippedDifferentContent.length}`,
+          cls: "gsync-badge gsync-badge-conflict",
+        });
+      }
+      if (r.errors.length > 0) {
+        badges.createSpan({
+          text: `⚠ 错误 ${r.errors.length}`,
+          cls: "gsync-badge gsync-badge-conflict",
+        });
+      }
+    }
+
+    const actions = contentEl.createDiv({ cls: "gsync-modal-actions" });
+    const onBtnClick = (btn: HTMLButtonElement, fn: () => void) => {
+      btn.disabled = this.busy;
+      if (typeof btn.addEventListener === "function") btn.addEventListener("click", fn);
+    };
+
+    const rescanBtn = actions.createEl("button", { text: "🔍 重新扫描（只读预览）" });
+    onBtnClick(rescanBtn, () => void this.runScan(true));
+
+    if (this.report && this.report.dryRun && (this.report.identicalDuplicateFiles > 0 || this.report.duplicateFoldersFound > 0)) {
+      const cleanBtn = actions.createEl("button", {
+        text: `🧹 确认移入云端回收站（${this.report.identicalDuplicateFiles} 个副本 · 30 天可恢复）`,
+        cls: "mod-cta",
+      });
+      onBtnClick(cleanBtn, () => void this.runScan(false));
+    }
+
+    if (this.report && !this.report.dryRun) {
+      const syncBtn = actions.createEl("button", { text: "🔄 立即执行一次同步刷新缓存", cls: "mod-cta" });
+      onBtnClick(syncBtn, () => {
+        this.close();
+        void this.plugin.sync(false);
+      });
+    }
+
+    if (this.report && this.report.sampleDuplicates.length > 0) {
+      contentEl.createEl("h4", {
+        text: `相同重复文件示例（显示前 ${this.report.sampleDuplicates.length} 项，共 ${this.report.identicalDuplicateFiles} 项）`,
+      });
+      const listEl = contentEl.createDiv({ cls: "gsync-diff-list" });
+      for (const p of this.report.sampleDuplicates) {
+        const row = listEl.createDiv({ cls: "gsync-diff-row" });
+        row.createSpan({ text: "MD5 相同", cls: "gsync-diff-tag gsync-badge-up" });
+        row.createSpan({ text: p });
+      }
+    }
+
+    if (this.report && this.report.skippedDifferentContent.length > 0) {
+      contentEl.createEl("h4", {
+        text: `内容不同的同名文件（已安全跳过，绝不删除，共 ${this.report.skippedDifferentContent.length} 项）`,
+      });
+      const listEl = contentEl.createDiv({ cls: "gsync-diff-list" });
+      for (const p of this.report.skippedDifferentContent.slice(0, 30)) {
+        const row = listEl.createDiv({ cls: "gsync-diff-row" });
+        row.createSpan({ text: "安全保留", cls: "gsync-diff-tag gsync-badge-conflict" });
+        row.createSpan({ text: p });
       }
     }
   }
@@ -337,6 +506,11 @@ export default class GSyncPlugin extends Plugin {
       callback: () => void this.sync(false),
     });
     this.addCommand({
+      id: "sync-current-file",
+      name: this.isZh ? "⚡ 仅瞬时同步当前打开的笔记（免全库扫描）" : "Sync current active note now",
+      callback: () => void this.syncCurrentFile(),
+    });
+    this.addCommand({
       id: "check-sync-diff",
       name: this.isZh ? "检查云端差异 / 同步预览（只读不改文件）" : "Check Drive differences (dry-run preview)",
       callback: () => this.openControlModal(true),
@@ -345,6 +519,11 @@ export default class GSyncPlugin extends Plugin {
       id: "open-sync-panel",
       name: this.isZh ? "打开双向同步控制面板" : "Open sync control panel",
       callback: () => this.openControlModal(false),
+    });
+    this.addCommand({
+      id: "dedupe-drive-folder",
+      name: this.isZh ? "🧹 检查并清理云端重复副本（安全移入回收站）" : "Find and clean duplicate Drive copies (trash only)",
+      callback: () => this.openDedupeModal(),
     });
     this.addCommand({
       id: "sync-now-full-listing",
@@ -433,6 +612,87 @@ export default class GSyncPlugin extends Plugin {
 
   openControlModal(autoCheck = false) {
     new SyncControlModal(this.app, this, autoCheck).open();
+  }
+
+  openDedupeModal() {
+    new DedupeModal(this.app, this).open();
+  }
+
+  async runDedupe(dryRun: boolean, onProgress?: (msg: string) => void): Promise<DedupeReport> {
+    if (this.syncing) {
+      throw new Error(this.isZh ? "当前有同步任务正在运行，请等待同步完成后再执行重复项检查。" : "Sync is already running.");
+    }
+    const s = this.settings;
+    if (!s.clientId || !s.clientSecret || !s.refreshToken) {
+      throw new Error(this.isZh ? "尚未登录 Google Drive。" : "Not signed in to Google Drive.");
+    }
+    this.syncing = true;
+    this.ribbonEl?.addClass("gsync-ribbon-busy");
+    try {
+      this.drive.resetCache();
+      const remoteCache = s.readChangesOnly === false ? undefined : this.remoteCacheStore();
+      return await dedupeDriveFolder(this.drive, this.state, s.remoteFolder, {
+        dryRun,
+        includeHidden: s.syncDotFolders !== false,
+        configDir: this.app.vault.configDir,
+        remoteCache,
+        cacheKey: "main",
+        onProgress,
+      });
+    } finally {
+      this.syncing = false;
+      this.ribbonEl?.removeClass("gsync-ribbon-busy");
+    }
+  }
+
+  async syncCurrentFile(): Promise<void> {
+    if (this.syncing) {
+      new Notice(this.isZh ? "已有同步任务正在运行中，请稍候。" : "Sync already running.");
+      return;
+    }
+    const s = this.settings;
+    if (!s.clientId || !s.clientSecret || !s.refreshToken) {
+      new Notice(this.isZh ? "GDrive 同步：请先打开插件设置填写 OAuth 凭据并登录 Google Drive。" : "GSync: sign in first.");
+      return;
+    }
+    const active = typeof this.app.workspace?.getActiveFile === "function" ? this.app.workspace.getActiveFile() : null;
+    if (!active) {
+      new Notice(this.isZh ? "请先打开一篇笔记，再使用「瞬时同步当前笔记」。" : "Open a note first to sync the current file.");
+      return;
+    }
+    this.syncing = true;
+    this.ribbonEl?.addClass("gsync-ribbon-busy");
+    this.setStatus(this.isZh ? "GDrive: ⚡ 同步当前笔记…" : "GSync: syncing note…");
+    try {
+      this.drive.resetCache();
+      const remoteCache = s.readChangesOnly === false ? undefined : this.remoteCacheStore();
+      const res = await syncSingleFile(this.app, this.drive, s, this.state, active.path, {
+        remoteCache,
+        cacheKey: "main",
+      });
+      await this.saveAll();
+      const sec = (res.elapsedMs / 1000).toFixed(1);
+      const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      this.setStatus(`${this.isZh ? "GDrive" : "GSync"}: ${timeStr} ⚡✓`, "latest", `${active.path} (${sec}s)`);
+      if (this.isZh) {
+        if (res.action === "up-to-date") new Notice(`⚡ 当前笔记已是最新（${sec}s）：${active.name}`);
+        else if (res.action === "uploaded") new Notice(`⚡ 当前笔记已瞬时上传（${sec}s）：${active.name}`);
+        else if (res.action === "downloaded") new Notice(`⚡ 已瞬时拉取云端最新版（${sec}s）：${active.name}`);
+        else new Notice(`⚡ 双端同时修改，已保留本机并另存云端副本（${sec}s）：${res.conflictCopy}`, 12000);
+      } else {
+        new Notice(`GSync (${sec}s): ${res.action} — ${active.name}`);
+      }
+    } catch (e) {
+      this.setStatus(this.isZh ? "GDrive: 同步出错" : "GSync: error", "error");
+      new Notice(
+        this.isZh ? `瞬时同步当前笔记失败：${(e as Error).message}` : `Single-file sync failed: ${(e as Error).message}`,
+        12000
+      );
+    } finally {
+      this.syncing = false;
+      this.lastSyncEnded = Date.now();
+      this.ribbonEl?.removeClass("gsync-ribbon-busy");
+    }
   }
 
   async checkPlan(opts: { fullListing?: boolean } = {}): Promise<SyncPlanReport> {
@@ -792,12 +1052,13 @@ export default class GSyncPlugin extends Plugin {
       uploaded: 0, downloaded: 0, retimed: 0, deletedLocal: 0, deletedRemote: 0,
       conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [], needsRestart: false, needsTeams: false, settings: null,
     };
-    const add = (r: SyncResult) => {
+    const add = (r: SyncResult, isMain = false) => {
       total.uploaded += r.uploaded;
       total.downloaded += r.downloaded;
       total.retimed += r.retimed;
       total.deletedLocal += r.deletedLocal;
       total.deletedRemote += r.deletedRemote;
+      if (isMain && r.listing) total.listing = r.listing;
       for (const k of ["conflicts", "errors", "warnings", "skipped", "readOnlyKept"] as const) total[k].push(...r[k]);
     };
     const hooks = {
@@ -849,7 +1110,7 @@ export default class GSyncPlugin extends Plugin {
         const access = await this.drive.folderAccess(rootId);
         this.access.set(job.id, access);
         add(await runSync(this.app, this.drive, s, job.state(), hooks, { ...job.scope, readOnly: !access.canEdit },
-          { ...options, remoteCache, cacheKey: job.id }));
+          { ...options, remoteCache, cacheKey: job.id }), job.id === "main");
         if (job.id === "main" && s.configSync.enabled) {
           if (!access.canEdit) {
             total.warnings.push("Settings sync skipped: the whole-vault Drive folder is view-only for you.");
@@ -911,8 +1172,10 @@ export default class GSyncPlugin extends Plugin {
     this.setStatus(this.isZh ? "GDrive: 正在同步…" : "GSync: syncing…");
     this.activeProgress = new SyncProgress(() => performance.now(), this.isZh ? "zh" : "en");
     this.renderProgress(true, !quiet);
+    const syncStartedAt = Date.now();
     try {
       const r = await this.syncAllFolders(quiet, options);
+      const elapsedSec = ((Date.now() - syncStartedAt) / 1000).toFixed(1);
       this.syncInProgress = false;
       this.lastCheckReport = null;
       await this.saveAll();
@@ -926,13 +1189,18 @@ export default class GSyncPlugin extends Plugin {
       if (r.conflicts.length) parts.push(this.isZh ? `⚡${r.conflicts.length} 项冲突` : `⚠ ${r.conflicts.length} conflict(s)`);
       const summary = parts.length ? parts.join(" ") : (this.isZh ? "已是最新" : "up to date");
       const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const modeTag = r.listing === "changes" ? "⚡增量" : "全量";
+      const statusTip = this.isZh
+        ? `上次同步：${timeStr}（${modeTag} · ${elapsedSec}s）· ${summary}（点击打开同步控制面板）`
+        : `Last sync: ${timeStr} (${elapsedSec}s) · ${summary}`;
       this.setStatus(
         `${this.isZh ? "GDrive" : "GSync"}: ${timeStr} ${allErrors.length ? "⚠" : "✓"}`,
-        allErrors.length ? "error" : "latest"
+        allErrors.length ? "error" : "latest",
+        statusTip
       );
 
       const mode = s.notices;
-      const prefix = this.isZh ? "GDrive 同步" : "GSync";
+      const prefix = this.isZh ? `GDrive 同步 (${modeTag} ${elapsedSec}s)` : "GSync";
       if (mode === "all") {
         if (!quiet || parts.length || allErrors.length) new Notice(`${prefix}: ${summary}`);
       } else {
@@ -940,7 +1208,7 @@ export default class GSyncPlugin extends Plugin {
         const text = compactNotice({ summary, changed, skipped: r.skipped.length, settings: r.settings, readOnlyKept: r.readOnlyKept.length }, mode, quiet);
         if (text) {
           const msg = createFragment();
-          msg.appendText((this.isZh ? text.replace(/^GSync:/, "GDrive 同步:") : text) + " ");
+          msg.appendText((this.isZh ? text.replace(/^GSync:/, `${prefix}:`) : text) + " ");
           const link = msg.createEl("a", { text: this.isZh ? "查看报告" : "Show report", href: "#" });
           link.addEventListener("click", (ev) => {
             ev.preventDefault();

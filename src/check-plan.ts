@@ -1,3 +1,4 @@
+import { Platform } from "obsidian";
 import type { App, TFile } from "obsidian";
 import { DriveClient, MissingFolderError, RemoteFile, RemoteTree } from "./drive";
 import type { GSyncSettings } from "./settings";
@@ -139,6 +140,7 @@ export async function checkSyncPlan(
         filterKey: JSON.stringify([prefix, [...scope.otherPrefixes].sort(), rules, configDir, allowDotFiles]),
         fullListing: opts.fullListing,
         includeHidden: allowDotFiles,
+        listConcurrency: Platform.isMobile ? 4 : 10,
       });
       const listed: RemoteTree = listing.tree;
       for (const [rel, f] of listed.files) remote.set(toVault(rel), f);

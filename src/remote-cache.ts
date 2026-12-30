@@ -18,6 +18,10 @@ export interface RemoteCache {
   fullAt: number;
   files: Record<string, RemoteFile>;
   folders: Record<string, string>;
+  /** Pre-existing extra Drive copies at the same path, preserved so incremental Changes API stays active even with duplicates. */
+  duplicates?: Record<string, RemoteFile[]>;
+  /** Secondary duplicate Drive folder ids -> relative folder path, so changes inside either folder are tracked incrementally. */
+  extraFolders?: Record<string, string>;
 }
 
 /** Where caches are kept: one per synced folder (whole vault, each pair). */
@@ -41,7 +45,15 @@ export interface DriveChange {
 
 /** What the changes feed needs from DriveClient. */
 export interface ChangesClient {
-  listTree(rootId: string, opts: { skip?: (path: string, isFolder: boolean) => boolean; progress?: (folders: number, items: number) => void; includeHidden?: boolean }): Promise<RemoteTree>;
+  listTree(
+    rootId: string,
+    opts: {
+      skip?: (path: string, isFolder: boolean) => boolean;
+      progress?: (folders: number, items: number) => void;
+      includeHidden?: boolean;
+      concurrency?: number;
+    }
+  ): Promise<RemoteTree>;
   changesUsable(rootId: string): Promise<{ usable: boolean; driveId?: string }>;
   startPageToken(driveId?: string): Promise<string>;
   listChanges(token: string, driveId?: string): Promise<{ changes: DriveChange[]; newStartPageToken: string }>;
@@ -63,18 +75,51 @@ const keep = (f: ChangedFile): RemoteFile => {
 /**
  * Apply changes from Drive's changes feed to a cache, in place. Returns why a full listing is
  * needed instead, or null when the cache is up to date. Folder changes (new, renamed, moved,
- * trashed) and two files at one path always need a full listing.
+ * trashed) and new unexpected same-path collisions trigger a full listing, while pre-existing
+ * tracked duplicates stay cached so Changes API stays fast.
  */
-export function applyChanges(cache: RemoteCache, changes: DriveChange[], skip: (path: string, isFolder: boolean) => boolean, includeHidden = false): string | null {
+export function applyChanges(
+  cache: RemoteCache,
+  changes: DriveChange[],
+  skip: (path: string, isFolder: boolean) => boolean,
+  includeHidden = false
+): string | null {
   const folderPath = new Map<string, string>();
   for (const [path, id] of Object.entries(cache.folders)) folderPath.set(id, path);
+  for (const [id, path] of Object.entries(cache.extraFolders ?? {})) folderPath.set(id, path);
+
   const filePath = new Map<string, string>();
   for (const [path, f] of Object.entries(cache.files)) filePath.set(f.id, path);
+
+  const dupPath = new Map<string, string>();
+  for (const [path, list] of Object.entries(cache.duplicates ?? {})) {
+    for (const f of list) dupPath.set(f.id, path);
+  }
+
+  const removeDup = (id: string) => {
+    const old = dupPath.get(id);
+    if (old === undefined || !cache.duplicates?.[old]) return;
+    const next = cache.duplicates[old].filter((f) => f.id !== id);
+    if (next.length) cache.duplicates[old] = next;
+    else delete cache.duplicates[old];
+    dupPath.delete(id);
+  };
+
   const forget = (id: string) => {
+    removeDup(id);
     const old = filePath.get(id);
     if (old === undefined) return;
     delete cache.files[old];
     filePath.delete(id);
+    // If a primary copy was trashed/moved, promote a tracked duplicate copy if one remains at that path.
+    const remaining = cache.duplicates?.[old];
+    if (remaining && remaining.length > 0) {
+      const promoted = remaining.shift() as RemoteFile;
+      if (!remaining.length) delete cache.duplicates![old];
+      dupPath.delete(promoted.id);
+      cache.files[old] = promoted;
+      filePath.set(promoted.id, old);
+    }
   };
 
   for (const c of changes) {
@@ -89,13 +134,17 @@ export function applyChanges(cache: RemoteCache, changes: DriveChange[], skip: (
       // A synced folder. Unchanged (for example GSync just made it): nothing to do.
       const path = folderPath.get(id) as string;
       const slash = path.lastIndexOf("/");
-      const expectedParent = cache.folders[slash >= 0 ? path.slice(0, slash) : ""];
+      const parentPath = slash >= 0 ? path.slice(0, slash) : "";
       const sameName = f?.name === (slash >= 0 ? path.slice(slash + 1) : path);
-      if (!gone && path && sameName && f?.parents?.includes(expectedParent)) continue;
+      const validParent = !!f?.parents?.some((p) => folderPath.get(p) === parentPath);
+      if (!gone && path && sameName && validParent) continue;
       if (!gone && !path && id === cache.rootId) continue; // the synced folder itself
       return "a synced Drive folder was renamed, moved or deleted";
     }
-    if (gone) { forget(id); continue; }
+    if (gone) {
+      forget(id);
+      continue;
+    }
     const file: ChangedFile = f;
     if (file.mimeType === FOLDER_MIME) {
       if (parent !== undefined) return "a folder was added to the synced Drive folder";
@@ -107,9 +156,19 @@ export function applyChanges(cache: RemoteCache, changes: DriveChange[], skip: (
     }
     const dir = folderPath.get(parent) as string;
     const path = dir ? `${dir}/${file.name}` : file.name;
-    if ((!includeHidden && file.name.startsWith(".")) || skip(path, false)) { forget(id); continue; }
+    if ((!includeHidden && file.name.startsWith(".")) || skip(path, false)) {
+      forget(id);
+      continue;
+    }
     const other = cache.files[path];
-    if (other && other.id !== id) return `two Drive files have the same path: ${path}`;
+    if (other && other.id !== id) {
+      // If this id was already a known pre-existing duplicate at this exact path, update it in-place without invalidating the whole cache.
+      if (dupPath.get(id) === path && cache.duplicates?.[path]) {
+        cache.duplicates[path] = cache.duplicates[path].map((d) => (d.id === id ? keep(file) : d));
+        continue;
+      }
+      return `two Drive files have the same path: ${path}`;
+    }
     forget(id);
     cache.files[path] = keep(file);
     filePath.set(id, path);
@@ -118,11 +177,17 @@ export function applyChanges(cache: RemoteCache, changes: DriveChange[], skip: (
 }
 
 export function treeFromCache(cache: RemoteCache): RemoteTree {
+  const duplicates = new Map<string, RemoteFile[]>();
+  for (const [path, list] of Object.entries(cache.duplicates ?? {})) {
+    if (list.length) duplicates.set(path, list.map((f) => ({ ...f })));
+  }
+  const extraFolders = new Map<string, string>(Object.entries(cache.extraFolders ?? {}));
   return {
     files: new Map(Object.entries(cache.files)),
     folders: new Map(Object.entries(cache.folders)),
     warnings: [],
-    duplicates: new Map(),
+    duplicates,
+    extraFolders,
   };
 }
 
@@ -151,6 +216,7 @@ export async function listRemote(
     filterKey: string;
     fullListing?: boolean;
     includeHidden?: boolean;
+    listConcurrency?: number;
     now?: number;
   }
 ): Promise<RemoteListing> {
@@ -159,19 +225,39 @@ export async function listRemote(
   const full = async (fullReason: string, usable: boolean, driveId?: string): Promise<RemoteListing> => {
     // The position is read before the listing, so changes made while listing are read next time.
     const token = usable && store ? await drive.startPageToken(driveId) : "";
-    const tree = await drive.listTree(rootId, { skip: opts.skip, progress: opts.progress, includeHidden: opts.includeHidden });
-    const cacheable = usable && !!store && !tree.duplicates?.size;
+    const tree = await drive.listTree(rootId, {
+      skip: opts.skip,
+      progress: opts.progress,
+      includeHidden: opts.includeHidden,
+      ...(opts.listConcurrency !== undefined ? { concurrency: opts.listConcurrency } : {}),
+    });
+    const cacheable = usable && !!store;
     return {
       tree,
       incremental: false,
       fullReason,
       commit: async (folders) => {
         if (!store) return;
-        if (!cacheable) { await store.save(opts.key, null); return; }
-        await store.save(opts.key, {
-          version: 1, rootId, filterKey: opts.filterKey, token, fullAt: now,
-          files: Object.fromEntries(tree.files), folders: Object.fromEntries(folders),
-        });
+        if (!cacheable) {
+          await store.save(opts.key, null);
+          return;
+        }
+        const next: RemoteCache = {
+          version: 1,
+          rootId,
+          filterKey: opts.filterKey,
+          token,
+          fullAt: now,
+          files: Object.fromEntries(tree.files),
+          folders: Object.fromEntries(folders),
+        };
+        if (tree.duplicates?.size) {
+          next.duplicates = Object.fromEntries(tree.duplicates);
+        }
+        if (tree.extraFolders?.size) {
+          next.extraFolders = Object.fromEntries(tree.extraFolders);
+        }
+        await store.save(opts.key, next);
       },
     };
   };
@@ -184,7 +270,7 @@ export async function listRemote(
   if (!cache || cache.version !== 1) return full("first listing", true, driveId);
   if (cache.rootId !== rootId) return full("the Drive folder changed", true, driveId);
   if (cache.filterKey !== opts.filterKey) return full("excludes or folder pairs changed", true, driveId);
-  if (!(now - cache.fullAt < FULL_LISTING_EVERY_MS) ) return full("daily full listing", true, driveId);
+  if (!(now - cache.fullAt < FULL_LISTING_EVERY_MS)) return full("daily full listing", true, driveId);
 
   let feed: { changes: DriveChange[]; newStartPageToken: string };
   try {
@@ -204,7 +290,14 @@ export async function listRemote(
     tree,
     incremental: true,
     commit: async (folders) => {
-      await store.save(opts.key, { ...cache, token: feed.newStartPageToken, folders: Object.fromEntries(folders) });
+      const next: RemoteCache = {
+        ...cache,
+        token: feed.newStartPageToken,
+        folders: Object.fromEntries(folders),
+      };
+      if (next.duplicates && !Object.keys(next.duplicates).length) delete next.duplicates;
+      if (next.extraFolders && !Object.keys(next.extraFolders).length) delete next.extraFolders;
+      await store.save(opts.key, next);
     },
   };
 }

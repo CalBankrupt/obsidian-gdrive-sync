@@ -570,7 +570,11 @@ async function main() {
       createBinary: async (p, b, o) => adapter.writeBinary(p, b, o),
       createFolder: async (p) => { vaultDirs.add(p); },
     },
-    workspace: { onLayoutReady: () => {}, iterateAllLeaves: () => {} },
+    workspace: {
+      onLayoutReady: () => {},
+      iterateAllLeaves: () => {},
+      getActiveFile: () => (vaultFiles.has("小说正文/第一章.md") ? makeTFile("小说正文/第一章.md") : null),
+    },
     fileManager: { trashFile: async (f) => { vaultFiles.delete(f.path); } },
   };
 
@@ -582,7 +586,7 @@ async function main() {
   assert.equal(plugin.settings.maxFileSizeMB, 15, "iOS default maxFileSizeMB must be 15 MB");
   assert.equal(plugin.settings.syncDotFolders, true, "dot-folder sync must stay enabled on iOS");
   assert.equal(plugin.settings.uiLanguage, "zh");
-  assert.equal(commands.length, 7, "all 7 Chinese commands must register on iOS");
+  assert.equal(commands.length, 9, "all 9 Chinese commands must register on iOS");
   assert.ok(protocolHandlers.has("gsync-auth"), "iOS must register obsidian://gsync-auth protocol handler");
   assert.equal(docListeners.get("visibilitychange")?.size, 1, "iOS must attach visibilitychange checkpoint listener");
   assert.equal(winListeners.get("pagehide")?.size, 1, "iOS must attach pagehide checkpoint listener");
@@ -678,7 +682,12 @@ async function main() {
   assert.equal(dec(vaultFiles.get(".claude/skills/V4_Workflow_Guardrails/SKILL.md").bytes), "iOS 端新修订技能");
   assert.equal(dec(vaultFiles.get(conflictFiles[0]).bytes), "桌面端并发修订技能");
 
-  // 9) Open SyncControlModal & SyncReportModal on iOS -> zero errors, Chinese UI verified
+  // 9) Instant single-note sync (syncCurrentFile) + SyncControlModal & SyncReportModal on iOS -> zero errors
+  putVault("小说正文/第一章.md", "iOS 端单篇瞬时同步修订稿");
+  await plugin.syncCurrentFile();
+  const remoteCh1 = [...driveFiles.values()].find((f) => f.name === "第一章.md");
+  assert.equal(dec(remoteCh1.bytes), "iOS 端单篇瞬时同步修订稿", "syncCurrentFile must upload active note instantly on iOS");
+
   plugin.openControlModal(false);
   plugin.showLastReport();
   assert.equal(openedModals.length, 2);

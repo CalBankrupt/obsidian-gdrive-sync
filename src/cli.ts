@@ -13,6 +13,7 @@ import { createCliApp } from "./cli-adapter";
 import { ConfigSyncResult, DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
 import { startDesktopLoopbackAuth } from "./desktop-loopback-auth";
 import { DriveClient, isSharedDrivePath } from "./drive";
+import { dedupeDriveFolder } from "./fast-actions";
 import { CacheStore, RemoteCache } from "./remote-cache";
 import { cleanPath, DEFAULT_SETTINGS, FolderPair, GSyncSettings } from "./settings";
 import { ALWAYS_EXCLUDED_DOTS, runSync, SyncResult, SyncScope, SyncState, syncWideWarnings, underPrefix } from "./sync";
@@ -27,7 +28,7 @@ Object.assign(Platform as unknown as Record<string, unknown>, {
   isDesktopApp: true,
 });
 
-export const CLI_VERSION = "1.3.0";
+export const CLI_VERSION = "1.4.0";
 const PLUGIN_ID = "gsync";
 const DEFAULT_LOCK_STALE_MS = 2 * 60 * 60 * 1000; // 2 hours
 
@@ -62,12 +63,13 @@ export interface CliIo {
 }
 
 export interface ParsedCliArgs {
-  command: "check" | "sync" | "auth" | "help" | "version";
+  command: "check" | "sync" | "auth" | "dedupe" | "help" | "version";
   vault?: string;
   configDir: string;
   json: boolean;
   full: boolean;
   allowDeletions: boolean;
+  apply: boolean;
   quiet: boolean;
   noBrowser: boolean;
   clientId?: string;
@@ -84,6 +86,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   let json = false;
   let full = false;
   let allowDeletions = false;
+  let apply = false;
   let quiet = false;
   let noBrowser = false;
   let clientId: string | undefined;
@@ -112,6 +115,14 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     }
     if (arg === "--allow-deletions") {
       allowDeletions = true;
+      continue;
+    }
+    if (arg === "--apply") {
+      apply = true;
+      continue;
+    }
+    if (arg === "--dry-run") {
+      apply = false;
       continue;
     }
     if (arg === "--quiet" || arg === "-q") {
@@ -176,7 +187,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       unknownFlags.push(arg);
       continue;
     }
-    if (!command && (arg === "check" || arg === "sync" || arg === "auth")) {
+    if (!command && (arg === "check" || arg === "sync" || arg === "auth" || arg === "dedupe")) {
       command = arg;
       continue;
     }
@@ -190,6 +201,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     json,
     full,
     allowDeletions,
+    apply,
     quiet,
     noBrowser,
     clientId,
@@ -850,6 +862,7 @@ export interface CliSyncJsonReport {
 }
 
 async function runSyncCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
+  const startedAt = Date.now();
   const vaultRoot = resolveVaultRoot(args.vault, io.cwd ?? process.cwd(), args.configDir);
   const pluginDir = getPluginDir(vaultRoot, args.configDir);
   const lockPath = nodePath.join(pluginDir, ".sync.lock");
@@ -1101,8 +1114,9 @@ async function runSyncCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
     }
 
     const headerIcon = total.ok ? "✓" : "⚠";
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     io.stdout(
-      `[${headerIcon} sync] 双向同步完成 · ↑ 上传 ${total.uploaded} · ↓ 下载 ${total.downloaded} · 🗑 本地回收 ${total.deletedLocal} / 云端回收 ${total.deletedRemote} · ⚡ 冲突 ${total.conflicts.length}`
+      `[${headerIcon} sync] 双向同步完成 (${elapsedSec}s) · ↑ 上传 ${total.uploaded} · ↓ 下载 ${total.downloaded} · 🗑 本地回收 ${total.deletedLocal} / 云端回收 ${total.deletedRemote} · ⚡ 冲突 ${total.conflicts.length}`
     );
     io.stdout(`仓库路径: ${ctx.vaultRoot}`);
     io.stdout(`云端目录: ${ctx.settings.remoteFolder} (扫描方式: ${total.listing === "changes" ? "增量 Changes API" : "全量扫描"})`);
@@ -1112,8 +1126,12 @@ async function runSyncCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
     if (total.skipped.length > 0) {
       io.stdout(`跳过文件 (${total.skipped.length}): ${total.skipped.join(", ")}`);
     }
-    for (const w of total.warnings) {
+    const maxWarnLines = 15;
+    for (const w of total.warnings.slice(0, maxWarnLines)) {
       io.stderr(`提示: ${w}`);
+    }
+    if (total.warnings.length > maxWarnLines) {
+      io.stderr(`提示: 其余 ${total.warnings.length - maxWarnLines} 条提示已折叠（如存在云端历史重复项，可运行 \`dedupe\` 子命令预览清理）。`);
     }
     for (const err of total.errors) {
       io.stderr(`错误: ${err}`);
@@ -1238,6 +1256,78 @@ async function runAuthCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
   return donePromise;
 }
 
+async function runDedupeCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
+  const vaultRoot = resolveVaultRoot(args.vault, io.cwd ?? process.cwd(), args.configDir);
+  const pluginDir = getPluginDir(vaultRoot, args.configDir);
+  const lockPath = nodePath.join(pluginDir, ".sync.lock");
+  const dryRun = !args.apply;
+
+  let lock: { release: () => Promise<void>; lockPath: string } | null = null;
+  if (!dryRun) {
+    try {
+      lock = await acquireSyncLock(lockPath);
+    } catch (e) {
+      const errMsg = errorMessage(e);
+      if (args.json) io.stdout(JSON.stringify({ ok: false, dryRun, error: errMsg }, null, 2));
+      else io.stderr(`[✗ 同步锁定] ${errMsg}`);
+      return 1;
+    }
+  }
+
+  try {
+    const ctx = await loadVaultContext(vaultRoot, args.configDir, io.env ?? process.env);
+    if (!ctx.settings.clientId || !ctx.settings.clientSecret || !ctx.settings.refreshToken) {
+      const errMsg = `未找到有效的 Google Drive 登录凭据（配置文件: ${ctx.dataPath}）。请先在 Obsidian 中登录或运行 auth 子命令。`;
+      if (args.json) io.stdout(JSON.stringify({ ok: false, dryRun, error: errMsg }, null, 2));
+      else io.stderr(`[✗ 错误] ${errMsg}`);
+      return 1;
+    }
+
+    const drive = new DriveClient(createTokenProvider(ctx.settings));
+    const remoteCache = ctx.settings.readChangesOnly === false ? undefined : createRemoteCacheStore(ctx.cachePath, dryRun);
+    const report = await dedupeDriveFolder(drive, ctx.state, ctx.settings.remoteFolder, {
+      dryRun,
+      includeHidden: ctx.settings.syncDotFolders !== false,
+      configDir: args.configDir,
+      remoteCache,
+      cacheKey: "main",
+      onProgress: (msg) => {
+        if (!args.quiet && !args.json) io.stderr(`  ${msg}`);
+      },
+    });
+
+    const ok = report.errors.length === 0;
+    if (args.json) {
+      io.stdout(JSON.stringify({ ok, vault: ctx.vaultRoot, remoteFolder: ctx.settings.remoteFolder, ...report }, null, 2));
+      return ok ? 0 : 1;
+    }
+
+    const sec = (report.elapsedMs / 1000).toFixed(1);
+    if (dryRun) {
+      io.stdout(`[🔍 dedupe 预览] 扫描完成 (${sec}s) · 目录 ${report.scannedFolders} 个 · 文件 ${report.scannedFiles} 个`);
+      io.stdout(`  MD5 完全相同可清理副本: ${report.identicalDuplicateFiles} 个`);
+      io.stdout(`  重复文件夹: ${report.duplicateFoldersFound} 个`);
+      if (report.skippedDifferentContent.length > 0) {
+        io.stdout(`  内容不同已保护跳过: ${report.skippedDifferentContent.length} 个`);
+      }
+      if (report.identicalDuplicateFiles > 0 || report.duplicateFoldersFound > 0) {
+        io.stdout("  提示: 当前为只读预览未改动云端；如需移入 Google Drive 回收站（30 天可恢复），请附加 --apply 参数。");
+      }
+    } else {
+      io.stdout(
+        `[${ok ? "✓" : "⚠"} dedupe 完成] (${sec}s) · 已移入回收站文件 ${report.trashedFiles}/${report.identicalDuplicateFiles} · 已清理空重复目录 ${report.trashedEmptyFolders}/${report.duplicateFoldersFound}`
+      );
+      if (report.skippedDifferentContent.length > 0) {
+        io.stdout(`  内容不同已安全保留: ${report.skippedDifferentContent.length} 个`);
+      }
+      for (const err of report.errors) io.stderr(`错误: ${err}`);
+    }
+    return ok ? 0 : 1;
+  } finally {
+    await lock?.release();
+  }
+}
+
 export function formatHelpText(): string {
   return [
     `GDrive 双向同步命令行工具 (gdrive-sync-cli) v${CLI_VERSION}`,
@@ -1248,6 +1338,7 @@ export function formatHelpText(): string {
     "命令:",
     "  check               100% 只读检查本地仓库与 Google Drive 差异状态（绝不修改任何文件）",
     "  sync                执行完整双向同步（默认开启 .claude 等隐藏技能目录同步，原子保存状态）",
+    "  dedupe              检查并清理云端 MD5 完全相同的重复副本与空重复目录（默认只读预览，加 --apply 才移入回收站）",
     "  auth                启动本地 127.0.0.1 回环 OAuth 2.0 授权并保存 Refresh Token",
     "  help                显示本帮助说明",
     "",
@@ -1256,7 +1347,8 @@ export function formatHelpText(): string {
     "  --json              以结构化 JSON 格式输出结果（供自动化脚本 / 本地 LLM 工作流解析）",
     "  --full              忽略本地增量缓存，强制全量扫描 Google Drive 云端目录树",
     "  --allow-deletions   [仅 sync] 单次放行超过删除熔断上限的批量删除操作",
-    "  --quiet, -q         [仅 sync] 静默传输进度输出",
+    "  --apply             [仅 dedupe] 确认将 MD5 相同的重复副本与空重复目录移入 Google Drive 回收站（30 天可恢复）",
+    "  --quiet, -q         [仅 sync / dedupe] 静默进度输出",
     "  --client-id <ID>    [仅 auth] 指定或写入 Google OAuth Desktop Client ID",
     "  --client-secret <S> [仅 auth] 指定或写入 Google OAuth Client Secret",
     "  --remote-folder <P> [仅 auth] 指定云端目标文件夹路径（如 Obsidian/box）",
@@ -1305,6 +1397,9 @@ export async function runCli(argv: string[], customIo?: Partial<CliIo>): Promise
     }
     if (args.command === "sync") {
       return await runSyncCommand(args, io);
+    }
+    if (args.command === "dedupe") {
+      return await runDedupeCommand(args, io);
     }
     if (args.command === "auth") {
       return await runAuthCommand(args, io);

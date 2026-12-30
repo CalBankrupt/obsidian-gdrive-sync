@@ -232,37 +232,54 @@ export async function collectLocalFiles(
     }
   }
   if (allowDotFiles && typeof vault.adapter.list === "function") {
-    const walk = async (dir: string, insideDot: boolean) => {
+    const LOCAL_SCAN_CONCURRENCY = 16;
+    const normPrefix = prefix ? normalizeVaultPath(prefix) : "";
+    const queue: [string, boolean][] = [[normPrefix, normPrefix ? isDotPath(normPrefix) : false]];
+    const visitedDirs = new Set<string>([normPrefix]);
+    const scanDir = async (dir: string, insideDot: boolean) => {
       let listed: { files: string[]; folders: string[] };
       try {
         listed = await vault.adapter.list(dir);
       } catch {
         return;
       }
+      const statTasks: Promise<void>[] = [];
       for (const rawFile of listed.files) {
         const p = normalizeVaultPath(rawFile);
         if (!p) continue;
         const name = p.slice(p.lastIndexOf("/") + 1);
         if ((insideDot || name.startsWith(".")) && !local.has(p) && inScope(p) && !isExcluded(p, rules, configDir, true)) {
-          const st = await vault.adapter.stat(p);
-          if (st && st.type === "file") {
-            local.set(p, createVirtualTFile(vault, p, { mtime: st.mtime, size: st.size, ctime: st.ctime }));
-          }
+          statTasks.push(
+            vault.adapter.stat(p).then((st) => {
+              if (st && st.type === "file") {
+                local.set(p, createVirtualTFile(vault, p, { mtime: st.mtime, size: st.size, ctime: st.ctime }));
+              }
+            })
+          );
         }
       }
+      if (statTasks.length) await Promise.all(statTasks);
       for (const rawFolder of listed.folders) {
         const d = normalizeVaultPath(rawFolder);
         const name = d.slice(d.lastIndexOf("/") + 1);
         if (!name || d === configDir || ALWAYS_EXCLUDED_DOTS.has(name)) continue;
         if (isExcluded(d, rules, configDir, true)) continue;
         const nextDot = insideDot || name.startsWith(".");
-        if (!prefix || underPrefix(d, prefix) || underPrefix(prefix, d)) {
-          await walk(d, nextDot);
+        if ((!prefix || underPrefix(d, prefix) || underPrefix(prefix, d)) && !visitedDirs.has(d)) {
+          visitedDirs.add(d);
+          queue.push([d, nextDot]);
         }
       }
     };
-    const normPrefix = prefix ? normalizeVaultPath(prefix) : "";
-    await walk(normPrefix, normPrefix ? isDotPath(normPrefix) : false);
+    const running = new Set<Promise<void>>();
+    while (queue.length || running.size) {
+      while (queue.length && running.size < LOCAL_SCAN_CONCURRENCY) {
+        const [dir, insideDot] = queue.shift() as [string, boolean];
+        const task: Promise<void> = scanDir(dir, insideDot).finally(() => running.delete(task));
+        running.add(task);
+      }
+      if (running.size) await Promise.race(running);
+    }
   }
   return local;
 }
@@ -418,6 +435,7 @@ export async function runSync(
     filterKey: JSON.stringify([prefix, [...scope.otherPrefixes].sort(), rules, configDir, allowDotFiles]),
     fullListing: options.fullListing,
     includeHidden: allowDotFiles,
+    listConcurrency: Platform.isMobile ? 4 : 10,
   });
   const listed: RemoteTree = listing.tree;
   res.listing = listing.incremental ? "changes" : "full";
@@ -437,7 +455,7 @@ export async function runSync(
   }
   /** Every Drive file id the listing found, and every folder id in the synced folder. */
   const listedIds = new Set<string>([...tree.files.values(), ...[...(listed.duplicates?.values() ?? [])].flat()].map((f) => f.id));
-  const treeFolderIds = new Set<string>(tree.folders.values());
+  const treeFolderIds = new Set<string>([...tree.folders.values(), ...(listed.extraFolders?.keys() ?? [])]);
 
   const local = await collectLocalFiles(vault, inScope, rules, configDir, allowDotFiles, prefix);
   const remote = tree.files;
@@ -493,7 +511,11 @@ export async function runSync(
       if (!id) {
         let pending = creatingRemote.get(key);
         if (!pending) {
-          pending = drive.createFolder(p, parentId).then((created) => {
+          const createOrReuse =
+            typeof drive.ensureChildFolder === "function"
+              ? drive.ensureChildFolder(parentId, p, true)
+              : drive.createFolder(p, parentId);
+          pending = createOrReuse.then((created) => {
             tree.folders.set(key, created);
             return created;
           });
@@ -1110,20 +1132,53 @@ export async function runSync(
     return saving;
   };
 
+  // Zero-await fast path: skip completely unchanged files synchronously in memory (<2 ms for thousands of files),
+  // sending only genuinely changed/new/deleted/oversized files through the async worker pool.
+  const isUnchangedFast = (path: string): boolean => {
+    if (isExcluded(path, rules, configDir, allowDotFiles)) return true;
+    if (android?.blockedPaths.has(path)) return false;
+    const l = local.get(path);
+    const r = remote.get(path);
+    const s = state[path];
+    if (!l || !r || !s) return false;
+    if (maxBytes > 0 && (l.stat.size > maxBytes || Number(r.size ?? 0) > maxBytes)) return false;
+    if (s.missingSince !== undefined) return false;
+    if (l.stat.mtime !== s.localMtime || l.stat.size !== s.localSize) return false;
+    if (rev(r) !== s.remoteRev || r.id !== s.remoteId) return false;
+    if (r.modifiedTime && s.remoteTime !== r.modifiedTime) return false;
+    if (remoteCreatedText(r) !== s.remoteCtime) return false;
+    if (!scope.readOnly && !android && !settings.createdTimesStopped && !s.ctimeFromDownload) {
+      const cachedCtime = usableCreatedTime(l.stat.ctime);
+      if (cachedCtime !== undefined && clearlyEarlier(cachedCtime, remoteCreatedTime(r)) && msToDriveTime(cachedCtime) !== s.ctimeNotKept) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const activePaths: string[] = [];
+  for (const path of paths) {
+    if (isUnchangedFast(path)) done++;
+    else activePaths.push(path);
+  }
+  if (activePaths.length > 0) {
+    hooks.progress(done, paths.length, work());
+  }
+
   // Several files at once: most of a sync is waiting on Drive. Android stages each transfer
   // through its own recovery journal, so it keeps one file at a time.
   const concurrency = android ? 1 : filesAtOnce(settings.filesAtOnce, Platform.isMobile === true);
   let next = 0;
   const worker = async () => {
-    while (next < paths.length) {
-      const path = paths[next++];
+    while (next < activePaths.length) {
+      const path = activePaths[next++];
       done++;
       hooks.progress(done - 1, paths.length, work());
       await checkpoint();
       await syncPath(path);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(concurrency, paths.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, activePaths.length) }, worker));
   const lastSave = (): Promise<void> | null => saving; // set inside checkpoint()
   await lastSave();
   hooks.progress(paths.length, paths.length, work());

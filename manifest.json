@@ -1,7 +1,7 @@
 {
   "id": "gsync",
   "name": "GDrive 双向同步 (GSync CN)",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "minAppVersion": "1.12.3",
   "description": "Obsidian 与 Google Drive 直连双向同步插件（支持 Win/Linux/iOS/Android 全平台、.claude 等隐藏写作技能同步、只读差异预览、桌面 127.0.0.1 回环与跨设备凭据一键导入、以及无头 CLI）。Two-way Google Drive sync for Obsidian (desktop & iOS/mobile) and headless CLI.",
   "author": "dg0988 (MIT) / CalBankrupt CN Enhanced Edition",
