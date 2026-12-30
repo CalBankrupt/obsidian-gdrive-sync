@@ -1,9 +1,10 @@
 import { App, Notice, Platform, PluginSettingTab, Setting } from "obsidian";
 import type GSyncPlugin from "./main";
-import { DEFAULT_REDIRECT } from "./auth";
+import { DEFAULT_REDIRECT, formatCredentialBundle } from "./auth";
 import { DEFAULT_TRANSFER_CHUNK_MIB, MAX_FILES_AT_ONCE, normalizeTransferChunkSizeMiB, TRANSFER_CHUNK_OPTIONS_MIB } from "./transfer-settings";
 import { ConfigSyncSettings, DEFAULT_CONFIG_SYNC } from "./config-sync";
 import { isSharedDrivePath } from "./drive";
+import { safeRandomId } from "./sync";
 import { appendTeamsLink, TEAMS_NEEDED } from "./teams-offer";
 import { isNoticeMode, NOTICE_MODE_LABELS, NoticeMode } from "./sync-report";
 
@@ -91,6 +92,31 @@ export const DEFAULT_SETTINGS: GSyncSettings = {
   configSync: { ...DEFAULT_CONFIG_SYNC },
 };
 
+async function copyTextSafely(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* iOS WKWebView may reject clipboard API outside direct gesture */
+  }
+  try {
+    if (typeof document !== "undefined" && typeof document.body?.createEl === "function" && typeof document.execCommand === "function") {
+      const ta = document.body.createEl("textarea", { cls: "gsync-sr-copy-area" });
+      ta.value = text;
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
+
 const NOTICE_MODE_LABELS_ZH: Record<NoticeMode, string> = {
   all: "完整通知（含冲突/跳过清单）",
   compact: "精简模式（每次同步仅一行统计）",
@@ -119,7 +145,8 @@ export class GSyncSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     const s = this.plugin.settings;
     containerEl.empty();
-    const authMode: AuthMode = s.authMode ?? (Platform.isMobile ? "web" : "loopback");
+    const isMobile = !!Platform.isMobile;
+    const authMode: AuthMode = isMobile ? "web" : (s.authMode ?? "loopback");
     if (authMode === "web") void this.plugin.prepareSignInLink?.();
 
     new Setting(containerEl)
@@ -140,40 +167,56 @@ export class GSyncSettingTab extends PluginSettingTab {
     if (typeof containerEl.createEl === "function") {
       const details = containerEl.createEl("details", { cls: "gsync-guide-box" });
       if (details && typeof details.createEl === "function") {
-        details.createEl("summary", { text: "📖 首次配置：3 分钟创建个人免费 Google Cloud OAuth 凭据 & Linux 多机同步指南（点击展开）" });
+        details.createEl("summary", {
+          text: isMobile
+            ? "📱 iPhone / iPad 快速配置指南（免建新凭据极速法 & 独立登录法，点击展开）"
+            : "📖 首次配置：3 分钟创建个人免费 Google Cloud OAuth 凭据 & iOS / Linux 多机同步指南（点击展开）",
+        });
         const ol = details.createEl("ol");
         if (ol && typeof ol.createEl === "function") {
-          const steps = [
-            "打开 https://console.cloud.google.com/ 新建免费项目，进入 APIs & Services（API 和服务）→ Library（库），搜索并启用 Google Drive API。",
-            "进入 Google Auth Platform / OAuth consent screen（OAuth 同意屏幕）：受众选 External（外部），添加自己的 Gmail 为测试用户，并在 Audience 页面点击 Publish app（发布应用 → In production），使刷新令牌长期有效。",
-            "进入 Credentials（凭据）→ Create Credentials（创建凭据）→ OAuth client ID（OAuth 客户端 ID）：应用类型选择 Desktop app（桌面应用），复制生成的 Client ID 和 Client Secret 粘贴到下方。",
-            "点击下方「使用 Google 登录」（本地 127.0.0.1 回环直连，不经过任何第三方服务器）。",
-            "Linux / 本地 LLM 机器免浏览器配置：在 Windows 登录成功后点击「复制 Refresh Token」，填到 Linux 端设置或同步插件目录的 data.json 中，即可在桌面端或命令行 gdrive-sync-cli.cjs 自动同步全部稿件与 .claude 技能！",
-          ];
+          const steps = isMobile
+            ? [
+                "【极速法 · 推荐，无需新建 Web 凭据】在已登录的 Windows / Linux / Mac 电脑 Obsidian 插件设置页点击「复制跨设备凭据 JSON」，通过隔空投送 / 文件传输助手发到手机，粘贴到下方「一键导入跨设备凭据 JSON」并点导入，即可立即同步！",
+                "【独立登录法】若想直接在 iPhone / iPad 的 Safari 登录：在同一个 Google Cloud 项目中新建一个类型为 Web application（Web 应用）的 OAuth 客户端，将 Authorized redirect URIs 设为下方「Web 登录回调页地址」，填好 Client ID / Secret 后点击「使用 Google 登录」即可。",
+                "【大库防闪退提示】iOS 系统给 Obsidian 分配的内存较小，建议点击下方「套用 iOS 省内存推荐设置」（单文件上限 15 MB、并发 2），且首次全量同步期间保持 Obsidian 在前台亮屏。",
+              ]
+            : [
+                "打开 https://console.cloud.google.com/ 新建免费项目，进入 APIs & Services（API 和服务）→ Library（库），搜索并启用 Google Drive API。",
+                "进入 Google Auth Platform / OAuth consent screen（OAuth 同意屏幕）：受众选 External（外部），添加自己的 Gmail 为测试用户，并在 Audience 页面点击 Publish app（发布应用 → In production），使刷新令牌长期有效。",
+                "进入 Credentials（凭据）→ Create Credentials（创建凭据）→ OAuth client ID（OAuth 客户端 ID）：应用类型选择 Desktop app（桌面应用），复制生成的 Client ID 和 Client Secret 粘贴到下方。",
+                "点击下方「使用 Google 登录」（本地 127.0.0.1 回环直连，不经过任何第三方服务器）。",
+                "iOS（iPhone / iPad）与 Linux 跨机复用：登录成功后点击「复制跨设备凭据 JSON」，在手机端设置页一键粘贴导入即可免浏览器同步，或粘贴至 Linux 端 .obsidian/plugins/gsync/data.json 配合 gdrive-sync-cli.cjs 自动同步全部稿件与 .claude 技能！",
+              ];
           for (const step of steps) ol.createEl("li", { text: step });
         }
       }
     }
 
-    new Setting(containerEl)
-      .setName("OAuth 授权模式")
-      .setDesc("Win10/Win11 与 Linux 桌面端强烈推荐使用「桌面本地回环 (127.0.0.1)」，Google 端创建 Desktop app（桌面应用）凭据即可，无需配置任何回调网址。")
-      .addDropdown((d) => {
-        d.addOption("loopback", "桌面本地回环 127.0.0.1（推荐 Win / Linux，零外部依赖）");
-        d.addOption("web", "Web 回调页模式（兼容 Android / iOS 移动端）");
-        d.setValue(authMode).onChange(async (v) => {
-          s.authMode = v === "web" ? "web" : "loopback";
-          await this.plugin.saveAll();
-          this.refresh();
+    if (!isMobile) {
+      new Setting(containerEl)
+        .setName("OAuth 授权模式")
+        .setDesc("Win10/Win11 与 Linux 桌面端强烈推荐使用「桌面本地回环 (127.0.0.1)」，Google 端创建 Desktop app（桌面应用）凭据即可，无需配置任何回调网址。")
+        .addDropdown((d) => {
+          d.addOption("loopback", "桌面本地回环 127.0.0.1（推荐 Win / Linux，零外部依赖）");
+          d.addOption("web", "Web 回调页模式（兼容 Android / iOS 移动端）");
+          d.setValue(authMode).onChange(async (v) => {
+            s.authMode = v === "web" ? "web" : "loopback";
+            await this.plugin.saveAll();
+            this.refresh();
+          });
         });
-      });
+    } else {
+      new Setting(containerEl)
+        .setName("当前设备授权模式")
+        .setDesc("移动端（iOS / Android）自动启用 Web 回调页模式，同时也完全兼容直接导入桌面端的凭据 JSON / Refresh Token。");
+    }
 
     new Setting(containerEl)
       .setName("OAuth Client ID（客户端 ID）")
       .setDesc(
         authMode === "loopback"
           ? "来自 Google Cloud Console → Credentials → OAuth client ID（类型：Desktop app / 桌面应用）。"
-          : "来自 Google Cloud Console → Credentials → OAuth client ID（类型：Web application / Web 应用）。"
+          : "若使用一键导入桌面凭据请保持与桌面端一致；若直接点手机登录按钮请填写 Web application（Web 应用）类型的客户端 ID。"
       )
       .addText((t) =>
         t.setPlaceholder("xxx.apps.googleusercontent.com").setValue(s.clientId).onChange(async (v) => {
@@ -225,8 +268,8 @@ export class GSyncSettingTab extends PluginSettingTab {
     if (waitingUrl) {
       status.addButton((b) =>
         b.setButtonText("复制授权链接").onClick(async () => {
-          await navigator.clipboard.writeText(waitingUrl);
-          new Notice("授权链接已复制到剪贴板，请粘贴到浏览器打开。");
+          const ok = await copyTextSafely(waitingUrl);
+          new Notice(ok ? "授权链接已复制到剪贴板，请粘贴到浏览器打开。" : "剪贴板不可用，请重试。");
         })
       );
       status.addButton((b) =>
@@ -239,9 +282,27 @@ export class GSyncSettingTab extends PluginSettingTab {
 
     if (s.refreshToken) {
       status.addButton((b) =>
+        b.setButtonText("复制跨设备凭据 JSON").onClick(async () => {
+          const json =
+            this.plugin.exportCredentialBundle?.() ??
+            formatCredentialBundle({
+              clientId: s.clientId,
+              clientSecret: s.clientSecret,
+              refreshToken: s.refreshToken,
+              remoteFolder: s.remoteFolder,
+            });
+          const ok = await copyTextSafely(json);
+          new Notice(
+            ok
+              ? "已复制跨设备凭据 JSON（含 ID / Secret / Token / 云端目录），可直接粘贴到 iPhone / iPad 或 Linux 导入，请勿泄露给他人。"
+              : "复制失败，请检查剪贴板权限。"
+          );
+        })
+      );
+      status.addButton((b) =>
         b.setButtonText("复制 Refresh Token").onClick(async () => {
-          await navigator.clipboard.writeText(s.refreshToken);
-          new Notice("Refresh Token 已复制（可直接导入到你的 Linux / 异地电脑，请勿泄露给他人）。");
+          const ok = await copyTextSafely(s.refreshToken);
+          new Notice(ok ? "Refresh Token 已复制（请勿泄露给他人）。" : "复制失败，请检查剪贴板权限。");
         })
       );
       status.addButton((b) =>
@@ -254,9 +315,34 @@ export class GSyncSettingTab extends PluginSettingTab {
       );
     }
 
+    let bundleDraft = "";
+    new Setting(containerEl)
+      .setName("一键导入跨设备凭据 JSON（推荐 iOS / 新设备）")
+      .setDesc("将从桌面端复制的凭据 JSON（或整份 data.json）粘贴到这里，点「导入凭据」即可一次性填好 Client ID、Secret、Refresh Token 和云端目录。")
+      .addTextArea((t) => {
+        t.inputEl.rows = 3;
+        t.setPlaceholder('{"clientId":"...","clientSecret":"...","refreshToken":"...","remoteFolder":"Obsidian/box"}').onChange((v) => {
+          bundleDraft = v;
+        });
+      })
+      .addButton((b) =>
+        b.setButtonText("导入凭据").onClick(async () => {
+          if (!bundleDraft.trim()) {
+            new Notice("请先在输入框中粘贴跨设备凭据 JSON。");
+            return;
+          }
+          try {
+            await this.plugin.importCredentialBundle?.(bundleDraft);
+            new Notice("✓ 跨设备凭据导入成功！可直接开始同步。");
+          } catch (e) {
+            new Notice(`导入失败：${(e as Error).message}`, 10000);
+          }
+        })
+      );
+
     new Setting(containerEl)
       .setName("Refresh Token（手动导入 / 跨机复用）")
-      .setDesc("可选：直接粘贴另一台已登录电脑复制的 Refresh Token（需使用同一对 Client ID / Secret），免去在 Linux 机器上再次打开浏览器授权。")
+      .setDesc("可选：单独粘贴 Refresh Token（需使用同一对 Client ID / Secret）。")
       .addText((t) => {
         t.inputEl.type = "password";
         t.setValue(s.refreshToken).onChange(async (v) => {
@@ -269,12 +355,28 @@ export class GSyncSettingTab extends PluginSettingTab {
     if (authMode === "web") {
       new Setting(containerEl)
         .setName("Web 登录回调页地址 (Redirect URI)")
-        .setDesc("必须与 Google Cloud Web 应用凭据中的 Authorized redirect URIs 完全一致。")
+        .setDesc("使用手机浏览器直接登录时，必须与 Google Cloud Web 应用凭据中的 Authorized redirect URIs 完全一致。")
         .addText((t) =>
           t.setValue(s.redirectUri).onChange(async (v) => {
             s.redirectUri = v.trim() || DEFAULT_REDIRECT;
             await this.plugin.saveAll();
             void this.plugin.prepareSignInLink?.();
+          })
+        );
+    }
+
+    if (isMobile) {
+      new Setting(containerEl)
+        .setName("📱 iOS / 移动端省内存一键优化")
+        .setDesc("针对上千文件的大型小说库优化手机端稳定性：将单文件上限设为 15 MB、并发传输设为 2、开启增量 Changes API，防止 iOS 后台或内存峰值闪退。")
+        .addButton((b) =>
+          b.setButtonText("套用移动端推荐参数").onClick(async () => {
+            s.maxFileSizeMB = 15;
+            s.filesAtOnce = 2;
+            s.readChangesOnly = true;
+            await this.plugin.saveAll();
+            new Notice("✓ 已套用 iOS / 移动端省内存推荐参数（15 MB 上限 · 2 并发 · 增量读取）。");
+            this.refresh();
           })
         );
     }
@@ -523,7 +625,7 @@ export class GSyncSettingTab extends PluginSettingTab {
       .setDesc("可将某个特定子文件夹单独映射到另一个 Google Drive 文件夹（主目录会自动避开已单独映射的子目录）。")
       .addButton((b) =>
         b.setButtonText("添加独立文件夹映射").onClick(async () => {
-          s.pairs.push({ id: crypto.randomUUID(), local: "", remote: "" });
+          s.pairs.push({ id: safeRandomId(), local: "", remote: "" });
           await this.plugin.saveAll();
           this.refresh();
         })
@@ -648,7 +750,7 @@ export class GSyncSettingTab extends PluginSettingTab {
             new Notice("Enter the client ID and secret first.");
             return;
           }
-          if (s.authMode === "loopback") void this.plugin.startLoopbackSignIn?.();
+          if (!Platform.isMobile && s.authMode === "loopback") void this.plugin.startLoopbackSignIn?.();
           else this.plugin.startSignIn();
         })
     );
@@ -656,8 +758,8 @@ export class GSyncSettingTab extends PluginSettingTab {
     if (s.refreshToken) {
       status.addButton((b) =>
         b.setButtonText("Copy refresh token").onClick(async () => {
-          await navigator.clipboard.writeText(s.refreshToken);
-          new Notice("Refresh token copied. Keep it private.");
+          const ok = await copyTextSafely(s.refreshToken);
+          new Notice(ok ? "Refresh token copied. Keep it private." : "Failed to copy refresh token.");
         })
       );
       status.addButton((b) =>
@@ -794,7 +896,7 @@ export class GSyncSettingTab extends PluginSettingTab {
     }
     new Setting(containerEl).addButton((b) =>
       b.setButtonText("Add a folder").onClick(async () => {
-        s.pairs.push({ id: crypto.randomUUID(), local: "", remote: "" });
+        s.pairs.push({ id: safeRandomId(), local: "", remote: "" });
         await this.plugin.saveAll();
         this.refresh();
       })

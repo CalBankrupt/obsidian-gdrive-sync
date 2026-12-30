@@ -14,8 +14,17 @@ export interface SyncReport {
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** One line for the notice at the end of settings sync. */
-export function settingsSummary(c: ConfigSyncResult): string {
+export function settingsSummary(c: ConfigSyncResult, locale: "en" | "zh" = "en"): string {
   const failed = c.items.filter((i) => i.outcome === "failed").length;
+  if (locale === "zh") {
+    const parts = [`已检查 ${c.checked} 项`];
+    if (c.downloaded) parts.push(`↓${c.downloaded}`);
+    if (c.uploaded) parts.push(`↑${c.uploaded}`);
+    if (c.deleted) parts.push(`🗑${c.deleted}`);
+    if (c.skipped.length) parts.push(`跳过 ${c.skipped.length}`);
+    if (failed) parts.push(`失败 ${failed}`);
+    return `GDrive 同步：配置与插件同步完成（${parts.join("，")}）。`;
+  }
   const parts = [`${plural(c.checked, "file")} checked`];
   if (c.downloaded) parts.push(`↓${c.downloaded}`);
   if (c.uploaded) parts.push(`↑${c.uploaded}`);
@@ -87,13 +96,41 @@ export interface ReportSection {
 
 const line = (i: ConfigReportItem) => (i.reason ? `${i.path}: ${i.reason}` : i.path);
 
+const OUTCOME_ZH: Record<ConfigReportItem["outcome"], string> = {
+  downloaded: "已下载",
+  uploaded: "已上传",
+  "deleted here": "本机已删除",
+  "moved to Drive trash": "已移入云端回收站",
+  skipped: "已跳过",
+  failed: "失败",
+  "not synced": "未同步",
+};
+
 /** The report as titled sections of plain lines, for the report window. Empty sections are left out. */
-export function reportSections(r: SyncReport): ReportSection[] {
+export function reportSections(r: SyncReport, locale: "en" | "zh" = "en"): ReportSection[] {
   const out: ReportSection[] = [];
   const add = (title: string, lines: string[]) => {
     if (lines.length) out.push({ title, lines });
   };
   const c = r.settings;
+  if (locale === "zh") {
+    if (c) {
+      const by = (o: ConfigReportItem["outcome"][]) => c.items.filter((i) => o.includes(i.outcome));
+      add("配置与插件：同步失败", by(["failed"]).map(line));
+      add("配置与插件：已跳过", by(["skipped"]).map(line));
+      add(
+        "配置与插件：已同步变更",
+        by(["downloaded", "uploaded", "deleted here", "moved to Drive trash"]).map((i) => `${OUTCOME_ZH[i.outcome]}：${line(i)}`)
+      );
+      add("配置与插件：按设置保持本地独立", by(["not synced"]).map(line));
+      if (!c.items.some((i) => i.outcome !== "not synced")) add("配置与插件", [`已是最新，共检查 ${c.checked} 项。`]);
+    } else if (r.settingsNotRun) {
+      add("配置与插件", [r.settingsNotRun]);
+    }
+    add("笔记与文件：同步失败", r.notes.errors);
+    add("笔记与文件：超出大小上限已跳过", r.notes.skipped);
+    return out;
+  }
   if (c) {
     const by = (o: ConfigReportItem["outcome"][]) => c.items.filter((i) => o.includes(i.outcome));
     add("Settings and plugins: failed", by(["failed"]).map(line));

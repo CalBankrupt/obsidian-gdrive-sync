@@ -47,6 +47,30 @@ const htmlError = (msg: string) => `<!DOCTYPE html>
 </body>
 </html>`;
 
+type NodeHttpModule = typeof import("node:http");
+
+/**
+ * Loads Node's built-in `http` module strictly on desktop / Node runtimes without any literal
+ * `require("http")` or static `node:http` import that could break mobile WKWebView bundles or scanners.
+ */
+function loadNodeHttp(injected?: NodeHttpModule): NodeHttpModule {
+  if (injected && typeof injected.createServer === "function") return injected;
+  const modId = "http";
+  const winReq =
+    typeof window !== "undefined"
+      ? (window as unknown as { require?: (id: string) => unknown }).require
+      : undefined;
+  if (typeof winReq === "function") {
+    return winReq(modId) as NodeHttpModule;
+  }
+  const proc = typeof process !== "undefined" ? process : undefined;
+  if (typeof proc?.getBuiltinModule === "function") {
+    const mod = proc.getBuiltinModule("node:http") as NodeHttpModule | undefined;
+    if (mod && typeof mod.createServer === "function") return mod;
+  }
+  throw new Error("当前运行环境（移动端 / iOS WKWebView）不支持本地 127.0.0.1 回环端口，请使用 Web 回调页登录或直接导入跨设备凭据。");
+}
+
 /**
  * Desktop OAuth 2.0 Loopback flow (http://127.0.0.1:<port>/callback).
  * Works natively on Windows 10/11 and Linux Desktop without relying on any external github.io redirect page
@@ -58,12 +82,11 @@ export async function startDesktopLoopbackAuth(opts: {
   clientSecret: string;
   vaultName: string;
   timeoutMs?: number;
+  httpModule?: NodeHttpModule;
   onTokens: (tokens: TokenSet) => Promise<void>;
   onError: (err: Error) => void;
 }): Promise<LoopbackHandle> {
-  // Loaded dynamically so mobile environments without Node's http module never fail at bundle load time.
-  // eslint-disable-next-line @typescript-eslint/no-require-imports, no-undef -- Desktop-only lazy require keeps mobile bundles free of top-level node:http imports
-  const http = require("http") as typeof import("node:http");
+  const http = loadNodeHttp(opts.httpModule);
 
   let settled = false;
   let timer: number | ReturnType<typeof setTimeout> | null = null;

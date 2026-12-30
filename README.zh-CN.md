@@ -83,7 +83,44 @@
 
 ---
 
-## 四、Linux 本地 LLM 服务器无头 CLI (`gdrive-sync-cli.cjs`) 指南
+## 四、iPhone / iPad (iOS & iPadOS) 安装与同步指南
+
+本插件原生兼容 **iOS / iPadOS Obsidian**（`isDesktopOnly: false`），针对 Apple WKWebView 做了全面适配：零静态 `require("http")` 依赖、自动切换移动端授权、4 MiB 移动端元数据重写上限防爆内存、自动 2 并发限流、切后台 `visibilitychange` / `pagehide` 紧急断点落盘以及窄屏触控排版。
+
+### 1. 用 BRAT 一键安装（最推荐，免翻找隐藏 `.obsidian` 目录）
+
+iOS 自带的「文件（Files）」App 默认隐藏 `.obsidian`，推荐直接使用社区插件 **BRAT** 安装与后续自动更新：
+
+1. 在 iPhone / iPad 的 Obsidian 中打开 **设置 → 第三方插件（Community plugins）→ 浏览**，搜索安装并启用 **BRAT**（Obsidian42 - BRAT）。
+2. 打开 **BRAT 设置 → Add Beta plugin（添加测试版插件）**。
+3. 输入仓库地址：`CalBankrupt/obsidian-gdrive-sync`，点击 **Add Plugin**。
+4. 回到 **第三方插件** 列表启用 **GDrive 双向同步 (GSync CN)**。
+
+*(也可手动用 `a-Shell` 或 `Working Copy` 将 GitHub Release 中的 `main.js`、`manifest.json`、`styles.css` 放入 `<你的仓库>/.obsidian/plugins/gsync/`。)*
+
+### 2. 完成登录（两种方案任选）
+
+#### 方案 A：10 秒跨设备凭据 JSON 一键导入（最省事，无需新建 Web 凭据！）
+1. 在已登录的 Windows / Linux / macOS 电脑 Obsidian 设置页点击 **「复制跨设备凭据 JSON」**（包含 `clientId`、`clientSecret`、`refreshToken` 与 `remoteFolder`）。
+2. 通过隔空投送（AirDrop）/ iCloud 通用剪贴板 / 微信文件传输助手发送到 iPhone / iPad（用完即删聊天记录，切勿泄露）。
+3. 在 iPhone / iPad 的 Obsidian 插件设置页找到 **「一键导入跨设备凭据 JSON」**，粘贴进去并点击 **「导入凭据」**，即可直接点击同步！
+   > *说明：Google OAuth 的刷新令牌换取接口是标准 HTTPS POST，手机端复用桌面端签发的刷新令牌与同一对凭据完全合法有效，不需要额外创建 Web 应用凭据。*
+
+#### 方案 B：在 iPhone / iPad 上通过 Safari 独立登录
+1. 在本仓库 GitHub 页面打开 **Settings → Pages**，将 Source 设为 **Deploy from a branch** → 分支 `main`、目录 `/docs`，开启你自己的静态回调页：
+   `https://calbankrupt.github.io/obsidian-gdrive-sync/callback.html`
+2. 在**同一个** Google Cloud 项目中新建一个类型为 **Web application（Web 应用）** 的 OAuth 客户端，将上述 URL 加入 **Authorized redirect URIs（已获授权的重定向 URI）**。
+3. 在 iPhone / iPad 插件设置中粘贴这个 Web 客户端的 `Client ID` 与 `Client Secret`，确认「Web 登录回调页地址」一致，点击 **「使用 Google 登录」**，授权后自动跳回 Obsidian。
+
+### 3. iOS 大型仓库稳定运行建议
+
+- 在插件设置顶部点击 **「📱 套用移动端推荐参数」**（将单文件上限设为 `15 MB`、并发设为 `2`、启用增量 Changes API）。
+- 如果桌面仓库包含上千个历史备份文件（如 `backup/`、`_dual_flash_v4u1_runtime/`），可在 iOS 端单独把这些目录加入「排除规则」，既省手机空间又能秒级同步正文与设定。
+- **首次全量同步期间请保持 Obsidian 在前台且屏幕常亮**（iOS 切后台数秒后会冻结所有 App 网络连接；如意外中断，后台断点保存会自动记住已完成进度，下次点同步自动续传）。
+
+---
+
+## 五、Linux 本地 LLM 服务器无头 CLI (`gdrive-sync-cli.cjs`) 指南
 
 `gdrive-sync-cli.cjs` 专为无图形界面（Headless）的 Linux 服务器、WSL2 或自动化批处理设计。只要机器安装了 **Node.js 18 或更高版本**，无需执行 `npm install`，单文件即可直接运行。
 
@@ -243,7 +280,7 @@ systemctl --user enable --now gsync-box.timer
 
 ---
 
-## 五、源码构建、测试与开源部署说明
+## 六、源码构建、测试与开源部署说明
 
 ### 1. 环境要求与构建命令
 
@@ -283,7 +320,7 @@ npm test
 
 ---
 
-## 六、开源致谢与许可证 (MIT License)
+## 七、开源致谢与许可证 (MIT License)
 
 本项目基于 **MIT License** 开源发布：
 

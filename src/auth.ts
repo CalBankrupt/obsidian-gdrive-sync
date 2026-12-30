@@ -5,7 +5,7 @@ const TOKEN_URL = "https://oauth2.googleapis.com/token";
 // Full Drive scope so the plugin can see files that already exist in the
 // chosen folder (drive.file would only see files this plugin created).
 export const SCOPE = "https://www.googleapis.com/auth/drive";
-export const DEFAULT_REDIRECT = "https://dg0988.github.io/ObsidianGSync/callback.html";
+export const DEFAULT_REDIRECT = "https://calbankrupt.github.io/obsidian-gdrive-sync/callback.html";
 export const PROTOCOL_ACTION = "gsync-auth";
 const PENDING_TTL_MS = 15 * 60 * 1000;
 
@@ -142,4 +142,51 @@ export async function refreshAccessToken(
   }
   const j = r.json as TokenResponse;
   return { accessToken: j.access_token, expiresAt: Date.now() + (j.expires_in - 60) * 1000 };
+}
+
+/** Portable credential payload for 1-tap transfer from Desktop to iOS / Linux without typing 3 long secrets. */
+export interface CredentialBundle {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  remoteFolder?: string;
+}
+
+export function formatCredentialBundle(bundle: CredentialBundle): string {
+  const out: CredentialBundle = {
+    clientId: bundle.clientId.trim(),
+    clientSecret: bundle.clientSecret.trim(),
+    refreshToken: bundle.refreshToken.trim(),
+  };
+  if (bundle.remoteFolder?.trim()) out.remoteFolder = bundle.remoteFolder.trim();
+  return JSON.stringify(out, null, 2);
+}
+
+/**
+ * Parses a JSON credential bundle (either our direct CredentialBundle or a full data.json export).
+ * Throws a user-friendly Chinese error if required fields are missing.
+ */
+export function parseCredentialBundle(raw: string): CredentialBundle {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch {
+    throw new Error("凭据格式不是有效的 JSON，请完整粘贴从桌面端复制的凭据内容。");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("凭据 JSON 必须是一个对象。");
+  }
+  const obj = parsed as Record<string, unknown>;
+  const src =
+    obj.settings && typeof obj.settings === "object" && !Array.isArray(obj.settings)
+      ? (obj.settings as Record<string, unknown>)
+      : obj;
+  const clientId = typeof src.clientId === "string" ? src.clientId.trim() : "";
+  const clientSecret = typeof src.clientSecret === "string" ? src.clientSecret.trim() : "";
+  const refreshToken = typeof src.refreshToken === "string" ? src.refreshToken.trim() : "";
+  const remoteFolder = typeof src.remoteFolder === "string" ? src.remoteFolder.trim() : "";
+  if (!clientId || !clientSecret || !refreshToken) {
+    throw new Error("凭据 JSON 缺少必要字段（需要 clientId、clientSecret 与 refreshToken）。");
+  }
+  return remoteFolder ? { clientId, clientSecret, refreshToken, remoteFolder } : { clientId, clientSecret, refreshToken };
 }

@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import * as fsp from "node:fs/promises";
+import * as nodeHttp from "node:http";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 import { Platform } from "obsidian";
@@ -26,7 +27,7 @@ Object.assign(Platform as unknown as Record<string, unknown>, {
   isDesktopApp: true,
 });
 
-export const CLI_VERSION = "1.2.0";
+export const CLI_VERSION = "1.3.0";
 const PLUGIN_ID = "gsync";
 const DEFAULT_LOCK_STALE_MS = 2 * 60 * 60 * 1000; // 2 hours
 
@@ -1184,6 +1185,7 @@ async function runAuthCommand(args: ParsedCliArgs, io: CliIo): Promise<number> {
     clientSecret: ctx.settings.clientSecret,
     vaultName: nodePath.basename(ctx.vaultRoot),
     timeoutMs,
+    httpModule: nodeHttp,
     onTokens: async (tokens) => {
       ctx.settings.refreshToken = tokens.refreshToken;
       await atomicWriteJson(ctx.dataPath, {

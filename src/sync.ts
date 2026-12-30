@@ -116,6 +116,21 @@ const rev = (f: RemoteFile) => f.md5Checksum ?? f.modifiedTime;
  * means reading and rewriting the whole file, which is not worth it for large media.
  */
 export const RETIME_MAX_BYTES = 32 * 1024 * 1024;
+/** Lower retime ceiling on iOS / mobile to avoid loading large binaries into memory just to update mtime. */
+export const MOBILE_RETIME_MAX_BYTES = 4 * 1024 * 1024;
+
+/** Cross-platform UUID generator with fallback for older iOS WebKit environments without crypto.randomUUID(). */
+export function safeRandomId(): string {
+  const c = typeof crypto !== "undefined" ? crypto : undefined;
+  if (typeof c?.randomUUID === "function") return c.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (typeof c?.getRandomValues === "function") c.getRandomValues(bytes);
+  else for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 /** How far a file's time may differ from the time we just set and still count as ours. */
 export const RETIME_TIME_SLACK_MS = TIME_SLACK_MS;
@@ -341,15 +356,26 @@ export async function runSync(
     }
     const ad = vault.adapter as Partial<typeof vault.adapter>;
     if (typeof ad.trashLocal === "function") {
-      await ad.trashLocal(path);
-      return;
+      try {
+        await ad.trashLocal(path);
+        return;
+      } catch {
+        // On iOS CapacitorAdapter, trashLocal may fail for hidden dot-paths; fall through to .trash move/copy.
+      }
     }
-    if (typeof ad.rename === "function" && typeof ad.mkdir === "function" && typeof ad.exists === "function") {
+    if (typeof ad.mkdir === "function" && typeof ad.exists === "function") {
       let dest = `.trash/${path}`;
       if (await ad.exists(dest)) dest = `.trash/${path}.${Date.now()}`;
       await ensureAdapterParent(dest);
-      await ad.rename(path, dest);
-      return;
+      if (typeof ad.rename === "function") {
+        await ad.rename(path, dest);
+        return;
+      }
+      if (typeof ad.copy === "function" && typeof ad.remove === "function") {
+        await ad.copy(path, dest);
+        await ad.remove(path);
+        return;
+      }
     }
     if (typeof ad.remove === "function") {
       await ad.remove(path);
@@ -678,7 +704,8 @@ export async function runSync(
     // The earlier created time wins: a later one in Drive is only remembered.
     if (ctime !== undefined && !clearlyEarlier(ctime, localCreatedTime(path, expected.ctime))) ctime = undefined;
     if (mtime === undefined && ctime === undefined) return remember();
-    if (expected.size > RETIME_MAX_BYTES) return remember();
+    const retimeLimit = Platform.isMobile ? MOBILE_RETIME_MAX_BYTES : RETIME_MAX_BYTES;
+    if (expected.size > retimeLimit) return remember();
     // The file keeps its modified time when only the created time changes.
     const mtimeToWrite = mtime ?? expected.mtime;
     // An edit made right after the write gets "now" as its time. If the time we write is that
@@ -779,7 +806,7 @@ export async function runSync(
   const freeCopyPath = async (path: string, label: string): Promise<string> => {
     let c = conflictPath(path).replace("(conflict ", `(${label} `);
     while (await vault.adapter.exists(c) || tree.files.has(c)) {
-      const suffix = "-" + crypto.randomUUID().slice(0, 8);
+      const suffix = "-" + safeRandomId().slice(0, 8);
       const dot = c.lastIndexOf(".");
       c = dot > c.lastIndexOf("/") ? c.slice(0, dot) + suffix + c.slice(dot) : c + suffix;
     }
@@ -868,7 +895,7 @@ export async function runSync(
         if (equal) { await record(path, r, expected); return; }
         let cPath = conflictPath(path);
         while (await vault.adapter.exists(cPath) || tree.files.has(cPath)) {
-          const suffix = "-" + crypto.randomUUID();
+          const suffix = "-" + safeRandomId();
           const dot = cPath.lastIndexOf(".");
           cPath = dot > cPath.lastIndexOf("/") ? cPath.slice(0, dot) + suffix + cPath.slice(dot) : cPath + suffix;
         }

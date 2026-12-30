@@ -1,6 +1,16 @@
 import { SyncProgress } from "./progress";
 import { App, Modal, Notice, ObsidianProtocolData, Platform, Plugin } from "obsidian";
-import { exchangeCode, isPendingValid, PendingAuth, prepareSignIn, PreparedSignIn, PROTOCOL_ACTION, refreshAccessToken } from "./auth";
+import {
+  exchangeCode,
+  formatCredentialBundle,
+  isPendingValid,
+  parseCredentialBundle,
+  PendingAuth,
+  prepareSignIn,
+  PreparedSignIn,
+  PROTOCOL_ACTION,
+  refreshAccessToken,
+} from "./auth";
 import { LoopbackHandle, startDesktopLoopbackAuth } from "./desktop-loopback-auth";
 import { DriveClient, FolderAccess, isSharedDrivePath } from "./drive";
 import { normalizeTransferChunkSizeMiB } from "./transfer-settings";
@@ -46,7 +56,7 @@ class SyncReportModal extends Modal {
         ? `完成时间：${this.report.finishedAt.toLocaleString()}`
         : `Finished ${this.report.finishedAt.toLocaleString()}.`,
     });
-    const sections = reportSections(this.report);
+    const sections = reportSections(this.report, this.zh ? "zh" : "en");
     if (!sections.length) {
       contentEl.createEl("p", { text: this.zh ? "全部同步顺利完成，无跳过项、无错误。" : "Nothing was skipped and nothing failed." });
     }
@@ -228,7 +238,7 @@ export default class GSyncPlugin extends Plugin {
   private prepared: PreparedSignIn | null = null;
   private loopbackHandle: LoopbackHandle | null = null;
   private autoSyncId: number | null = null;
-  private statusEl!: HTMLElement;
+  private statusEl?: HTMLElement;
   private ribbonEl: HTMLElement | null = null;
   private activeProgress: SyncProgress | null = null;
   private progressNotice: Notice | null = null;
@@ -277,12 +287,15 @@ export default class GSyncPlugin extends Plugin {
 
   async onload() {
     const data = ((await this.loadData()) ?? {}) as PluginData;
+    const isMobile = !!Platform.isMobile;
     const runtimeDefaults: Partial<GSyncSettings> = {
       uiLanguage: "zh",
       syncDotFolders: true,
-      authMode: Platform.isMobile ? "web" : "loopback",
+      authMode: isMobile ? "web" : "loopback",
+      ...(isMobile ? { maxFileSizeMB: 15 } : {}),
     };
     this.settings = { ...DEFAULT_SETTINGS, ...runtimeDefaults, ...(data.settings ?? {}) };
+    if (isMobile) this.settings.authMode = "web";
     this.settings.configSync = { ...DEFAULT_CONFIG_SYNC, ...(data.settings?.configSync ?? {}) };
     this.settings.pairs = (this.settings.pairs ?? []).map((p) => ({ ...p }));
     this.pairStates = data.pairStates ?? {};
@@ -297,12 +310,14 @@ export default class GSyncPlugin extends Plugin {
 
     this.settingTab = new GSyncSettingTab(this.app, this);
     this.addSettingTab(this.settingTab);
-    this.statusEl = this.addStatusBarItem();
-    if (typeof this.statusEl.addClass === "function") this.statusEl.addClass("gsync-statusbar-btn");
-    if (typeof this.statusEl.setAttribute === "function") {
+    if (typeof this.addStatusBarItem === "function") {
+      this.statusEl = this.addStatusBarItem();
+    }
+    if (typeof this.statusEl?.addClass === "function") this.statusEl.addClass("gsync-statusbar-btn");
+    if (typeof this.statusEl?.setAttribute === "function") {
       this.statusEl.setAttribute("aria-label", "点击打开 Google Drive 双向同步与差异检查面板");
     }
-    if (typeof this.statusEl.addEventListener === "function") {
+    if (typeof this.statusEl?.addEventListener === "function") {
       this.statusEl.addEventListener("click", () => this.openControlModal(false));
     }
     this.setStatus(this.isZh ? "GDrive: 就绪" : "GSync: idle");
@@ -356,6 +371,22 @@ export default class GSyncPlugin extends Plugin {
       this.progressNotice?.hide();
       this.loopbackHandle?.cancel();
     });
+
+    // iOS / mobile background safety: flush checkpoint immediately when OS hides or suspends the WebView mid-sync.
+    const flushOnBackground = () => {
+      if (this.syncing) void this.saveAll().catch(() => undefined);
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") flushOnBackground();
+    };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      this.register(() => document.removeEventListener("visibilitychange", onVisibilityChange));
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("pagehide", flushOnBackground);
+      this.register(() => window.removeEventListener("pagehide", flushOnBackground));
+    }
 
     // Google -> callback.html -> obsidian://gsync-auth?code=...&state=...
     this.registerObsidianProtocolHandler(PROTOCOL_ACTION, (params) => {
@@ -485,7 +516,9 @@ export default class GSyncPlugin extends Plugin {
       this.settingTab.refresh();
       const win = window.open(handle.url);
       if (win === null) {
-        await navigator.clipboard.writeText(handle.url).catch(() => undefined);
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(handle.url).catch(() => undefined);
+        }
         new Notice(
           this.isZh
             ? "未能自动弹出浏览器，授权链接已自动复制到剪贴板，请粘贴到浏览器中打开完成授权。"
@@ -594,7 +627,9 @@ export default class GSyncPlugin extends Plugin {
     this.pendingAuth = p.pending;
     this.prepared = null; // each attempt gets fresh codes
     if (win === null) {
-      void navigator.clipboard.writeText(p.url).catch(() => undefined);
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(p.url).catch(() => undefined);
+      }
       new Notice(
         this.isZh
           ? "无法自动打开浏览器，登录链接已复制到剪贴板，请手动粘贴到浏览器打开。"
@@ -634,6 +669,30 @@ export default class GSyncPlugin extends Plugin {
       await this.saveAll();
       this.settingTab.refresh();
     }
+  }
+
+  exportCredentialBundle(): string {
+    return formatCredentialBundle({
+      clientId: this.settings.clientId,
+      clientSecret: this.settings.clientSecret,
+      refreshToken: this.settings.refreshToken,
+      remoteFolder: this.settings.remoteFolder,
+    });
+  }
+
+  async importCredentialBundle(raw: string): Promise<void> {
+    const bundle = parseCredentialBundle(raw);
+    this.settings.clientId = bundle.clientId;
+    this.settings.clientSecret = bundle.clientSecret;
+    this.settings.refreshToken = bundle.refreshToken;
+    if (bundle.remoteFolder) {
+      const next = cleanPath(bundle.remoteFolder);
+      if (next && next !== this.settings.remoteFolder) this.state = {};
+      if (next) this.settings.remoteFolder = next;
+    }
+    this.setAccessToken("", 0);
+    await this.saveAll();
+    this.settingTab?.refresh();
   }
 
   setAccessToken(token: string, expiresAt: number) {
@@ -841,6 +900,14 @@ export default class GSyncPlugin extends Plugin {
     this.interruptedLastTime = false;
     this.ribbonEl?.addClass("gsync-ribbon-busy");
     await this.saveAll();
+    if (Platform.isMobile && !quiet && Object.keys(this.state).length === 0) {
+      new Notice(
+        this.isZh
+          ? "📱 移动端首次全量同步期间请保持 Obsidian 在前台亮屏；若中途切出，进度已自动保存，下次可断点续传。"
+          : "Keep Obsidian open and the screen awake during the first mobile sync.",
+        10000
+      );
+    }
     this.setStatus(this.isZh ? "GDrive: 正在同步…" : "GSync: syncing…");
     this.activeProgress = new SyncProgress(() => performance.now(), this.isZh ? "zh" : "en");
     this.renderProgress(true, !quiet);
@@ -902,7 +969,7 @@ export default class GSyncPlugin extends Plugin {
       const c = r.settings;
       if (mode === "all" && c && (!quiet || c.items.some((i) => i.outcome !== "not synced"))) {
         const msg = createFragment();
-        msg.appendText(settingsSummary(c) + " ");
+        msg.appendText(settingsSummary(c, this.isZh ? "zh" : "en") + " ");
         const link = msg.createEl("a", { text: this.isZh ? "查看详情" : "Show details", href: "#" });
         link.addEventListener("click", (ev) => {
           ev.preventDefault();

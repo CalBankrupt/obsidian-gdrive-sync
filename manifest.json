@@ -1,10 +1,10 @@
 {
   "id": "gsync",
   "name": "GDrive 双向同步 (GSync CN)",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "minAppVersion": "1.12.3",
-  "description": "Obsidian 与 Google Drive 直连双向同步插件（支持 .claude 等隐藏写作技能同步、只读差异预览、127.0.0.1 桌面回环授权与 Win/Linux 跨平台无头 CLI）。Two-way Google Drive sync for Obsidian & headless CLI.",
-  "author": "dg0988 (MIT) / CN Enhanced Edition",
-  "authorUrl": "https://github.com/dg0988/ObsidianGSync",
+  "description": "Obsidian 与 Google Drive 直连双向同步插件（支持 Win/Linux/iOS/Android 全平台、.claude 等隐藏写作技能同步、只读差异预览、桌面 127.0.0.1 回环与跨设备凭据一键导入、以及无头 CLI）。Two-way Google Drive sync for Obsidian (desktop & iOS/mobile) and headless CLI.",
+  "author": "dg0988 (MIT) / CalBankrupt CN Enhanced Edition",
+  "authorUrl": "https://github.com/CalBankrupt/obsidian-gdrive-sync",
   "isDesktopOnly": false
 }

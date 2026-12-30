@@ -1,5 +1,6 @@
+import { Platform } from 'obsidian';
 import type { DataAdapter, Stat } from 'obsidian';
-import { assertTransferChunkBytes } from './transfer-settings';
+import { assertTransferChunkBytes, MAX_TRANSFER_CHUNK_BYTES } from './transfer-settings';
 
 export const LOCAL_READ_CHUNK_SIZE = 1024 * 1024;
 export type Snapshot = Pick<Stat, 'size' | 'mtime' | 'type'> | null;
@@ -12,6 +13,22 @@ export async function assertLocalUnchanged(adapter: DataAdapter, path: string, e
   if (!sameStat(expected, await adapter.stat(path))) throw new Error('Local file changed during sync; retry sync');
 }
 
+async function* yieldBufferChunks(
+  adapter: DataAdapter,
+  path: string,
+  before: NonNullable<Snapshot>,
+  data: ArrayBuffer,
+  chunkSize: number
+): AsyncGenerator<ArrayBuffer> {
+  if (data.byteLength !== before.size) throw new Error('Incomplete local file stream');
+  await assertLocalUnchanged(adapter, path, before);
+  const bytes = new Uint8Array(data);
+  for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+    const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + chunkSize));
+    yield slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+  }
+}
+
 export async function* readLocalChunks(adapter: DataAdapter, path: string, chunkSize = LOCAL_READ_CHUNK_SIZE): AsyncGenerator<ArrayBuffer> {
   assertTransferChunkBytes(chunkSize);
   const streamAdapter = adapter as DataAdapter & { readLocalStream?: (p: string, chunkBytes: number) => AsyncGenerator<ArrayBuffer> };
@@ -21,10 +38,31 @@ export async function* readLocalChunks(adapter: DataAdapter, path: string, chunk
   }
   const before = await adapter.stat(path);
   if (!before || before.type !== 'file') throw new Error('Local file is missing');
-  // Obsidian's Android adapter uses this resource URL for large binary reads too.
+  // Obsidian's Android/iOS adapter exposes a local resource URL for binary streaming.
   // Local adapter URL: requestUrl is not a streaming file reader.
-  const response = await fetch(adapter.getResourcePath(path), { cache: 'no-store' });
-  if (!response.ok || !response.body) throw new Error('Cannot stream local file');
+  let response: Response;
+  try {
+    response = await fetch(adapter.getResourcePath(path), { cache: 'no-store' });
+  } catch (e) {
+    // On iOS WKWebView, capacitor:// fetch can occasionally reject on hidden dot-paths (e.g. .claude/skills/...).
+    // For reasonably sized files, safely fall back to adapter.readBinary with stat-integrity validation.
+    if (Platform.isIosApp && before.size <= MAX_TRANSFER_CHUNK_BYTES && typeof adapter.readBinary === 'function') {
+      const fallback = await adapter.readBinary(path);
+      yield* yieldBufferChunks(adapter, path, before, fallback, chunkSize);
+      return;
+    }
+    throw e;
+  }
+  if (!response.ok) throw new Error('Cannot stream local file');
+  if (!response.body) {
+    // Older/specific WebKit Response objects may omit ReadableStream body while still providing arrayBuffer().
+    if (before.size <= MAX_TRANSFER_CHUNK_BYTES && typeof response.arrayBuffer === 'function') {
+      const fallback = await response.arrayBuffer();
+      yield* yieldBufferChunks(adapter, path, before, fallback, chunkSize);
+      return;
+    }
+    throw new Error('Cannot stream local file');
+  }
   const reader = response.body.getReader();
   let buffer = new Uint8Array(chunkSize);
   let used = 0;

@@ -63,12 +63,14 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - run: npm run verify:ios
 
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             main.js
             manifest.json
+            gdrive-sync-cli.cjs
 
       - name: Publish release
         env:
@@ -76,6 +78,7 @@ jobs:
         run: |
           FILES="main.js manifest.json"
           if [ -f styles.css ]; then FILES="$FILES styles.css"; fi
+          if [ -f gdrive-sync-cli.cjs ]; then FILES="$FILES gdrive-sync-cli.cjs"; fi
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" $FILES --clobber
           else

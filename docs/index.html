@@ -1,25 +1,29 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GSync for Obsidian</title>
+<title>GDrive 双向同步 (GSync CN) for Obsidian</title>
 <style>
   :root { color-scheme: light dark; --bg:#fafafa; --fg:#1d1d1f; --muted:#6b6b70; --accent:#7c3aed; }
   @media (prefers-color-scheme: dark) { :root { --bg:#1b1b1f; --fg:#f2f2f4; --muted:#a0a0a8; --accent:#a78bfa; } }
-  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--fg); line-height:1.6; }
+  body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; background:var(--bg); color:var(--fg); line-height:1.65; }
   main { max-width: 42rem; margin: 0 auto; padding: 2.5rem 1.25rem 3rem; }
-  h1 { font-size: 1.6rem; margin: 0 0 .5rem; } h2 { font-size: 1.15rem; margin: 1.75rem 0 .4rem; }
-  p, li { color: var(--fg); } .muted { color: var(--muted); } a { color: var(--accent); }
+  h1 { font-size: 1.6rem; margin: 0 0 .5rem; }
+  p { color: var(--fg); } .muted { color: var(--muted); } a { color: var(--accent); }
 </style>
 </head>
 <body>
 <main>
-  <h1>GSync for Obsidian</h1>
-  <p class="muted">Free, open-source two-way sync between an Obsidian vault and a Google Drive folder, on desktop and mobile.</p>
-  <p>Files and sign-in tokens go directly between your device and Google, using an OAuth client you create in your own Google Cloud project. There is no GSync server.</p>
-  <p><a href="https://github.com/dg0988/ObsidianGSync#readme">Setup guide and source code</a> · <a href="privacy.html">Privacy policy</a> · <a href="https://community.obsidian.md/plugins/gsync">Obsidian plugin page</a></p>
-  <p class="muted">Made by ID Communications LLC · <a href="https://idcomm.tech">idcomm.tech</a></p>
+  <h1>GDrive 双向同步 (GSync CN)</h1>
+  <p class="muted">开源免费、支持 Windows / Linux / macOS / iOS / Android 的 Obsidian ↔ Google Drive 直连双向同步插件与无头 CLI。</p>
+  <p>你的笔记、写作技能与 OAuth 令牌仅在你的个人设备与 Google Drive 之间直接传输，无任何第三方中转服务器。</p>
+  <p>
+    <a href="https://github.com/CalBankrupt/obsidian-gdrive-sync">源码与中文使用指南</a> ·
+    <a href="privacy.html">隐私政策 / Privacy Policy</a> ·
+    <a href="callback.html">移动端 OAuth 回调页</a>
+  </p>
+  <p class="muted">Forked from <a href="https://github.com/dg0988/ObsidianGSync">dg0988/ObsidianGSync</a> under MIT License.</p>
 </main>
 </body>
 </html>

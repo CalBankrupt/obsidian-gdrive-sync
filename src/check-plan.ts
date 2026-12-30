@@ -116,7 +116,7 @@ export async function checkSyncPlan(
     ? {
         load: async (k) => {
           const cached = await opts.remoteCache?.load(k);
-          return cached ? structuredClone(cached) : null;
+          return cached ? (JSON.parse(JSON.stringify(cached)) as typeof cached) : null;
         },
         save: async () => {
           /* dry-run check never mutates remote cache */

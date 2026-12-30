@@ -1,6 +1,6 @@
 {
   "name": "gsync",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "GDrive 双向同步 (GSync CN): Obsidian vault & headless Node CLI two-way sync with Google Drive",
   "main": "main.js",
   "bin": {
@@ -11,6 +11,7 @@
     "build": "tsc --noEmit && node esbuild.config.mjs production",
     "lint": "eslint src",
     "test": "node tests/run.mjs",
+    "verify:ios": "node tests/ios-bundle-smoke.mjs",
     "version": "node version-bump.mjs && git add manifest.json versions.json"
   },
   "keywords": [

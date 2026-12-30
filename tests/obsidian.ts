@@ -1,4 +1,6 @@
-export const Platform = { isAndroidApp: true };
+export const Platform: { isAndroidApp: boolean; isMobile?: boolean; isMobileApp?: boolean; isIosApp?: boolean; isDesktop?: boolean } = {
+  isAndroidApp: true,
+};
 export class TFile {
   path = '';
   name = '';
